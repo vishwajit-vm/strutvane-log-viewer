@@ -1,8 +1,8 @@
 <div align="center">
 
-# Strutvane Logs
+# Strutvane Log Viewer
 
-**Zero-config logging for TypeScript apps: structured non-blocking logs, automatic rotation and retention, secret redaction, request logging, and a built-in, locked-down log viewer at /_strutvane/logs. Installed by default in Strutvane apps.**
+**Browse, search, tail and download your app's logs at `/_strutvane/logs`. One command to install, closed by default, and it reads the files Strutvane's built-in logging writes.**
 
 [![Status: pre-release](https://img.shields.io/badge/status-pre--release-orange)](https://github.com/vishwajit-vm/strutvane/blob/main/docs/14-roadmap.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -12,176 +12,194 @@
 </div>
 
 > [!NOTE]
-> **Pre-release (`0.1.0-next.0`).** The package is implemented and tested, but not released to npm yet. APIs may still change before 1.0. The spec is [RFC-0004](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0004-logs-package.md).
+> **`0.1.0`, the first release under this name.** This package used to be `@strutvane/logs`. Since [ADR-0022](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0022-laravel-style-log-channels.md) logging itself is part of the framework (`@strutvane/framework/log`), and this package is only the viewer. See [Migrating from `@strutvane/logs`](#migrating-from-strutvanelogs).
 
 ## What it is
 
-Strutvane Logs is part of **[Strutvane](https://github.com/vishwajit-vm/strutvane)**, a TypeScript framework and package ecosystem for enterprise B2B apps. It works in **any Node 24+ app** (plain `node:http`, Express, Hono, anything that speaks `Request`/`Response`), and it is installed **by default** in Strutvane apps.
+Laravel developers know [opcodesio/log-viewer](https://github.com/opcodesio/log-viewer): open a page, find the error. This is that page for **[Strutvane](https://github.com/vishwajit-vm/strutvane)** apps.
 
-- **Zero configuration.** `log.info('Invoice sent', { invoiceId })` just works. Records are one JSON object per line, and request context (requestId, traceId, tenant, actor) is added automatically.
-- **Never slows or crashes your app.** Log calls are synchronous, cheap and never throw. Writing happens off the hot path in batches. If the disk fails, logs fall back to stderr (with exactly one warning) and recover by themselves.
-- **Secrets never reach the disk.** Passwords, passphrases, tokens, cookies, sessions, authorization headers, API keys, signatures, one-time and MFA codes, PINs, card data, JWTs, credentials in URLs, secret query parameters (`?token=`, `&sig=`, `#access_token=`), well-known prefixed keys (`sk_live_…`, `ghp_…`, `AKIA…`, `xoxb-…`), private keys and card numbers (in text or stored as numbers) are redacted before anything is written. Add your own keys with `extraKeys`, or at runtime for every logger in the process with `registerSensitiveKeys(['taxNumber'])`.
-- **Safe storage.** Daily files with a size cap per file, retention (60 days by default), one file per process when several processes log, and a guaranteed flush on shutdown.
-- **Request logging.** One compact line per request: method, route template, status, duration and size. Query strings and bodies are never logged. When the route template isn't known, the path is logged with secrets redacted, token-like segments masked and its length capped.
-- **A built-in viewer** at `/_strutvane/logs`: search, filters, live tail, download (NDJSON or CSV) and clearing old files. It is **closed by default**: open in local development, token- or callback-protected elsewhere, and invisible (404) in production unless you set it up.
+Logging is built into the framework, Laravel style: channels in `config/logging.ts`, settings in `.env`, files in `storage/logs/`. This package reads those files.
 
-## Quick start
+- **Every file, one timeline.** Both formats (`line` and `json`, even mixed after a `LOG_FORMAT` change), every rotation part (`…-2.log`), and every process: the web process, queue workers and cluster workers each write their own file (`…worker-2.log`). The viewer merges them by timestamp, so one incident reads in the order it happened.
+- **Search that scales.** Filter by level, channel, text, time range, request id, route, status or tenant. Newest first, paged with an exact cursor. Files are read in fixed-size chunks, never whole, so a 10 GB log costs no more memory than a 10 KB one.
+- **Live tail** of new records, and **downloads** of a day as NDJSON or CSV (formula-safe for Excel).
+- **Closed by default.** Open on `localhost` while `APP_ENV=local`. Anywhere else, only for the users your gate allows, or with a token. Everyone else gets a 404, as if the page didn't exist.
+- **Two ways to show it:** the built-in page at `/_strutvane/logs` (no build step), or the `<LogViewer>` React screen inside your own admin.
+
+## Install
 
 ```bash
-pnpm add @strutvane/logs
+node strut add log-viewer
 ```
+
+That's it. The installer, in one transaction (preview it with `--dry-run --diff`):
+
+| File | Change |
+|---|---|
+| `config/log-viewer.ts` | Created: the viewer's settings (kept if you already have one) |
+| `config/index.ts` | Lists it as `logViewer` |
+| `.env`, `.env.example` | `LOG_VIEWER_ENABLED=true`, `LOG_VIEWER_TOKEN=` (empty: token access off) |
+| `bootstrap/providers.ts` | Registers `@strutvane/log-viewer/provider` |
+
+Run `node strut dev` and open <http://localhost:3000/_strutvane/logs>. `node strut remove log-viewer` reverses every edit (your `config/log-viewer.ts` is kept).
+
+If a file doesn't look like the one the skeleton ships, the installer leaves it alone and prints the one line to add yourself.
+
+## Who can open it
+
+| Situation | Access |
+|---|---|
+| `APP_ENV=local`, browser on the same machine | **Open**, for requests to `localhost`, `127.0.0.1` or `[::1]` from a loopback address. Any other `Host` header gets a 404 (this blocks DNS-rebinding pages), and so does another machine on the network |
+| Your gate (see below) | **Only your rule decides**: `true` opens it, anything else is a 404 |
+| `LOG_VIEWER_TOKEN` set (16+ characters) | `Authorization: Bearer <token>`, or sign in once in a browser: the page shows a form that posts the token to `/_strutvane/logs/login` and sets an 8-hour, HttpOnly, SameSite=Strict cookie. The token is never accepted in the URL (URLs end up in browser history, proxy logs and `Referer` headers). Also works in local mode from Docker, WSL or a VM |
+| Anything else (production with nothing set) | **404** |
+
+### The gate
+
+Like Laravel's `Gate::define('viewLogViewer', …)`, decide in your service provider who may open it. The gate receives the signed-in user that `@strutvane/auth` resolved. Start from `platformGate()`:
 
 ```ts
-import { log } from '@strutvane/logs'
+// app/providers/app.provider.ts
+import { type Application, ServiceProvider } from '@strutvane/framework'
+import { LogViewerGateToken, platformGate } from '@strutvane/log-viewer/provider'
 
-log.info('Invoice sent', { invoiceId: 'inv_42', amount: 120 })
-log.error('Payment failed', { orderId: 123, err: error }) // the error keeps its stack and cause chain
-
-const billing = log.child({ module: 'billing' })
-billing.warn('Retrying charge', { attempt: 2 })
+export class AppServiceProvider extends ServiceProvider {
+  override register(app: Application): void {
+    app.container.value(LogViewerGateToken, {
+      // Platform users (no tenant) with the 'system.logs' permission. Without a permission
+      // provider: platform users with the 'admin' role (or the roles you pass).
+      authorize: platformGate(),
+      // Optional: narrow what a user sees further, from the signed-in actor.
+      scopeRecords: (_request, { actor }) => undefined,
+      // Optional: your own audit sink (default: the framework logger).
+      onAudit: (event) => audit.write(event),
+    })
+  }
+}
 ```
 
-Logs go to `storage/logs/2026-11-14.ndjson` (one file per UTC day):
+**Why platform-only.** The log files hold every tenant's records. A tenant's own `admin` is a tenant role, so a gate that only checks a role name (`roles.includes('admin')`) would let a customer's admin read everyone's logs; `platformGate()` refuses every actor that has a `tenantId`. Grant `system.logs` only to platform roles.
 
-```json
-{"time":"2026-11-14T10:00:00.000Z","level":"info","msg":"Invoice sent","requestId":"9f1c…","fields":{"invoiceId":"inv_42","amount":120}}
+**Tenant actors are always held to their tenant.** Whatever your gate allows (and in local development or with the token too), an actor with a `tenantId` sees only records whose `tenantId` is its own, in search, downloads and the live tail; it sees which days exist but not file names or sizes; and it can't clear logs. `scopeRecords(request, { actor, ip, permissions })` applies on top of that and can only narrow it. Never build a scope from a request header: the client controls it.
+
+Only a literal `true` opens the viewer; a gate or a permission provider that throws is a 404 (fail closed). Every download and clear is audited (`onAudit`, or the framework logger when you set none) with the actor, its tenant, how access was granted and whether the request was scoped.
+
+### Settings: `config/log-viewer.ts`
+
+```ts
+import { defineConfig } from '@strutvane/framework'
+
+export default defineConfig((env) => ({
+  enabled: env.boolean('LOG_VIEWER_ENABLED', true),
+  path: '/_strutvane/logs',
+  token: env.optional('LOG_VIEWER_TOKEN'),
+  ipAllowList: [] as string[], // e.g. ['10.0.0.0/8']; checked against the socket peer, never a forwarded header
+}))
 ```
 
-Levels, lowest to highest: `trace`, `debug`, `info` (default), `warn`, `error`, `fatal`.
+Functions (the gate) live in code, not in this file, because `node strut config:cache` stores config as JSON. A wrong setting (a short token, an odd path, a bad IP range) stops the boot with a message naming it: a typo must never open the viewer by accident.
 
-## Request logging and the viewer
+## Using it
 
-Pick the adapter for your server. `logs()` adds request logging **and** the viewer in one line.
+The page has filters for **levels** (debug is off by default), **channel**, **search** text, **route**, **status** (`404` or `5xx`), **request id** and a **time range**; **Load older records** pages back; **Live tail** streams new records in; the **Files** list downloads a day as NDJSON or CSV; **Clear old logs** deletes files before today after you type `DELETE` (today's files and every process's newest file are never deleted).
 
-**Hono**
+Channels are the file channels of your `config/logging.ts` that write into `storage/logs` (`daily`, `single`, and any you add, such as `payments`).
+
+### In your own React admin
+
+```tsx
+import { LogViewer } from '@strutvane/log-viewer/react'
+
+export default function LogsPage() {
+  return <LogViewer pageSize={100} />
+}
+```
+
+`<LogViewer>` talks to the same API, so the same access rules apply. It has no look of its own: style the `lv-*` classes (or `[data-log-viewer]`) from your design. Log text is only ever rendered as text, so a log line can't become markup. Props: `basePath`, `pageSize` (at most 500), `maxRows` (records kept on screen, default 2,000), `title`, and `client` / `openTail` for tests.
+
+`createLogViewerClient()` is the same API as a small, browser-safe client, for any other front end.
+
+## The read API
+
+Under the viewer path (default `/_strutvane/logs`). Errors are RFC 9457 problems (`application/problem+json`) with a stable lowercase `code`.
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/api/files` | Files, newest first, and `channels` |
+| GET | `/api/records` | Records, newest first. `limit` (1–500, default 100), `cursor`, and the filters |
+| GET | `/api/download?day=YYYY-MM-DD&format=ndjson\|csv` | One day, oldest first, every process merged |
+| GET | `/api/tail` | Live tail (Server-Sent Events) |
+| GET | `/api/session` | The CSRF token for `clear` |
+| POST | `/api/clear` | `{"confirm":"DELETE","before":"YYYY-MM-DD"}` (platform callers only) |
+| GET | `/login` | The sign-in form for token access |
+| POST | `/login` | `token=…` (form) or `{"token":"…"}` (JSON): sets the session cookie and redirects to the page |
+
+Filters (all optional): `level` (comma-separated; `warn`, `fatal` and `trace` are accepted aliases), `channel`, `q`, `from`, `to` (ISO 8601), `route`, `status`, `requestId`, `traceId`, `tenantId`. An invalid filter is a 400 `invalid_query`, never silently ignored.
+
+Codes: `invalid_query`, `invalid_body`, `unauthenticated`, `forbidden`, `method_not_allowed`, `payload_too_large`, `unsupported_media_type`, `rate_limited` (too many live tails), `internal_error`. A viewer you may not open answers a plain 404.
+
+## Outside a Strutvane app
+
+The viewer is a plain Web handler, for anything that speaks `Request`/`Response`:
+
+```ts
+import { createViewerHandler } from '@strutvane/log-viewer'
+
+const viewer = createViewerHandler({
+  dir: '/srv/app/storage/logs',
+  authorize: (request) => isAdmin(request),
+})
+
+// in your server:
+if (viewer.matches(request)) return viewer.fetch(request, { ip: socketAddress })
+```
+
+### Request logging adapters (deprecated)
+
+`@strutvane/log-viewer/http`, `/node`, `/hono` and `/express` still log one line per request and mount the viewer, for apps that don't run on the Strutvane HTTP kernel. **They are deprecated:** request logging belongs in `@strutvane/framework` and will move there; until then they work as before. Without a `logger` option they write through a log manager built from `.env` (`createLogManager` from `@strutvane/framework/log`).
 
 ```ts
 import { Hono } from 'hono'
-import { logs } from '@strutvane/logs/hono'
+import { logs } from '@strutvane/log-viewer/hono'
 
 const app = new Hono()
 app.use(logs())
 ```
 
-**Express 5**
-
-```ts
-import express from 'express'
-import { logs, errorLogging } from '@strutvane/logs/express'
-
-const app = express()
-app.use(logs())
-// … your routes …
-app.use(errorLogging()) // logs unhandled errors with their stack, then passes them on
-```
-
-**Plain `node:http`**
-
-```ts
-import { createServer } from 'node:http'
-import { toNodeHandler, withRequestLogging } from '@strutvane/logs/node'
-import { createViewerHandler } from '@strutvane/logs/viewer'
-
-const viewer = createViewerHandler()
-const serveViewer = toNodeHandler((request, info) => viewer.fetch(request, info))
-
-createServer(
-  withRequestLogging((req, res) => {
-    if (viewer.matchesPath(new URL(req.url ?? '/', 'http://x').pathname)) return void serveViewer(req, res)
-    res.end('hello')
-  }),
-).listen(3000)
-```
-
-**Any `fetch`-style server** (Bun, Deno, Next.js route handlers…)
-
-```ts
-import { createRequestLogger } from '@strutvane/logs/http'
-
-const requests = createRequestLogger()
-export default { fetch: (request: Request) => requests.handle(request, (r) => app.fetch(r)) }
-```
-
-Every request gets one line like `GET /invoices/:id 200` with `{ method, route, status, durationMs, size }`. Server errors log at `error`, slow requests (over 1 s) at `warn`, and `/health` and `/ready` are skipped. The request id comes from a safe incoming `x-request-id` header, or a new UUID, and is echoed back in the response.
-
-### Who can open the viewer
-
-| Situation | Access |
-|---|---|
-| `APP_ENV=local` | Open, so `pnpm dev` just works, for requests to `localhost`, `127.0.0.1` or `[::1]` only (any other `Host` gets a 404, which blocks DNS-rebinding pages). When the runtime exposes the client's socket address, it must be loopback too (`127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`), so a dev server listening on `0.0.0.0` doesn't open the viewer to the network; when it doesn't, only the host is checked |
-| `LOGS_VIEWER_TOKEN` set (16+ characters) | `Authorization: Bearer <token>`, or open `/_strutvane/logs?token=<token>` once in a browser (sets an 8-hour, HttpOnly, SameSite=Strict cookie and redirects to a clean URL) |
-| You pass `authorize: (request) => boolean` | Only your rule decides (for example "admins only") |
-| Anything else (e.g. production with nothing set) | **404**, as if the viewer didn't exist |
-
-```ts
-logs({
-  viewer: {
-    authorize: async (request) => (await getUser(request))?.role === 'admin',
-    ipAllowList: ['10.0.0.0/8'],                       // optional, all modes
-    scopeRecords: (request) => {                        // optional tenant scoping
-      const tenant = tenantOf(request)
-      return tenant ? (record) => record.tenantId === tenant : undefined
-    },
-    onAudit: (event) => auditLog.write(event),          // clear and download events
-  },
-})
-```
-
-## Configuration
-
-Everything works with no configuration. Explicit options win over environment variables, which win over the defaults. An invalid **option** throws (a programming mistake). An invalid **environment value** never crashes the app: the default is used and one warning is logged.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `LOGS_ENABLED` | `true` | `false` turns every log call into a no-op |
-| `LOG_LEVEL` | `info` | Minimum level written |
-| `LOG_FORMAT` | `pretty` if `APP_ENV=local`, else `json` | Console format (files are always JSON) |
-| `LOGS_DRIVER` | `file` | `file` or `stdout` (`database` is planned; it falls back to `file` with a warning) |
-| `LOGS_PATH` | `storage/logs` | Log directory |
-| `LOGS_RETENTION_DAYS` | `60` | Days to keep files (`0` keeps them forever) |
-| `LOGS_MAX_DAILY_SIZE` | `30MB` | Size cap per file; a full file continues in `…-1.ndjson`, `…-2.ndjson` |
-| `LOGS_VIEWER_TOKEN` | — | Opens the viewer for token holders (16+ characters) |
-
-```ts
-import { createLogger } from '@strutvane/logs'
-
-const log = createLogger({
-  level: 'debug',
-  path: 'var/log/app',
-  retentionDays: 14,
-  sanitize: { extraKeys: ['iban'], extraPatterns: [/EMP-\d{6}/g] },
-  bindings: { service: 'billing-api' },
-  handleShutdown: true,
-})
-```
-
 ## Package entry points
 
-| Import | What it gives you |
+| Import | What |
 |---|---|
-| `@strutvane/logs` | `log`, `createLogger`, `runWithLogContext`, redaction, transports, file utilities |
-| `@strutvane/logs/http` | `createRequestLogger` for `Request`/`Response` handlers, plus the shared request-logging helpers |
-| `@strutvane/logs/node` | `withRequestLogging`, `toNodeHandler` (serve any Web handler from `node:http`) |
-| `@strutvane/logs/hono` | `requestLogging`, `logs` |
-| `@strutvane/logs/express` | `requestLogging`, `errorLogging`, `logs` |
-| `@strutvane/logs/viewer` | `createViewerHandler` and its building blocks |
-| `@strutvane/logs/provider` | The Strutvane app provider: binds `LoggerToken`, logs every request and serves the viewer through core hooks (`http.onRequest` / `http.onResponse`), configured by `config/logging.ts` |
+| `@strutvane/log-viewer` | `createViewerHandler`, the read API (`readPage`, `readDayLines`, `readLinesForward`, `describeFiles`, cursors), filters, CSV and access helpers |
+| `@strutvane/log-viewer/react` | `<LogViewer>`, `createLogViewerClient` (browser-safe) |
+| `@strutvane/log-viewer/provider` | The app provider, `LogViewerGateToken`, `createLogViewerProvider` |
+| `@strutvane/log-viewer/installer` | The installer `node strut add log-viewer` runs |
+| `@strutvane/log-viewer/http`, `/node`, `/hono`, `/express` | Request-logging adapters (deprecated) |
 
-`hono` and `express` are optional peer dependencies: install only the one you use.
+`@strutvane/framework` is a required peer dependency (`^0.2.0-next.6`); `react`, `hono` and `express` are optional peers.
 
-In a Strutvane app `create-strutvane` registers `@strutvane/logs/provider` for you. It reads
-`config/logging.ts` (`level`, `format`, `driver`, `path` relative to the project root, `retentionDays`,
-`maxDailySize`, `requests.ignore`, `requests.slowThresholdMs`, `viewer.enabled/path/token`, and
-`viewer.authorize/ipAllowList/scopeRecords/onAudit`), and never imports the framework: request logging
-and the viewer ride on the framework's core hooks. `createLogsProvider({ viewer: { authorize } })`
-sets the same access rules in code (and wins over the config file). The IP allow-list is checked
-against the hook's `clientAddress` (the socket peer, never a forwarded header); without one it denies.
+## Migrating from `@strutvane/logs`
+
+| Before | Now |
+|---|---|
+| `import { Log, logger, report } from '@strutvane/logs'` and the rest of the logging API | `@strutvane/framework/log` (built in; nothing to install) |
+| `log:tail`, `log:list`, `log:clear` | Built into the framework's `node strut` |
+| `@strutvane/logs/viewer` | `@strutvane/log-viewer` (the root entry) |
+| `@strutvane/logs/provider` (`config/logging.ts` `viewer`, `requests`) | `@strutvane/log-viewer/provider`, settings in `config/log-viewer.ts`, the gate in `LogViewerGateToken`. It no longer binds the logger or logs requests |
+| `authorize(request)` | `authorize(request, { actor, ip })` |
+| `LOGS_VIEWER_TOKEN` | `LOG_VIEWER_TOKEN` |
+| `@strutvane/logs/http`, `/node`, `/hono`, `/express` | `@strutvane/log-viewer/…` (deprecated) |
 
 ## Security, in short
 
-- **Redaction before storage**, by key (at any depth) and by pattern, with tripwire tests proving every rule matters.
-- **Log injection is impossible**: every record is exactly one line (newlines and U+2028/U+2029 are escaped), and incoming request ids are validated.
-- **The viewer** renders log text with `textContent` only, sends a strict CSP with a per-response nonce, checks a CSRF token and `Origin` before clearing, never deletes today's files, validates every parameter (no path traversal), re-redacts records on the way out, limits concurrent live tails (a slot is freed however a tail ends, including clients that vanish without closing; tails accept GET only) and bounds the work per search (files are read backwards in fixed-size chunks, never whole). Scoped viewers see which days exist, not file names or sizes.
+- **Deny by default**, a 404 for anyone without access, and secrets compared in constant time. The token is accepted in a header or a POST body, never in the URL.
+- **Tenant isolation**: `platformGate()` admits platform users only; any actor with a `tenantId` sees only its own tenant's records and can't clear, whatever the gate says.
+- **Audited**: every download and clear goes to `onAudit` or, by default, the framework logger.
+- **Log text is hostile**: the page renders it with `textContent` only under a strict CSP with a per-response nonce; the React screen renders it as text; CSV cells that could run as formulas are neutralised, including after leading spaces, no-break spaces or zero-width characters.
+- **No path traversal**: file names come from the directory listing and must match the framework's log file pattern; `day`, `channel` and `cursor` are validated.
+- **Records are re-redacted** on the way out, and searches match the redacted text, so a search can't guess a secret.
+- **Bounded work**: pages scan at most 100,000 lines, reads go in fixed-size chunks, lines over 1 MiB are skipped unread, at most 5 live tails run at once (a slot is freed however a tail ends).
+- **Clearing** needs the CSRF token, a same-origin request and `"confirm":"DELETE"`, and never deletes today's files.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
@@ -189,24 +207,20 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 | Package | Role |
 |---------|------|
-| [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) | Backend & database core |
-| [`@strutvane/auth`](https://github.com/vishwajit-vm/strutvane-auth) | Authentication, authorization, tenancy, audit |
-| [`@strutvane/ui`](https://github.com/vishwajit-vm/strutvane-ui) | Metadata-driven frontend |
-| [`@strutvane/core`](https://github.com/vishwajit-vm/strutvane-core) | Kernel: container, providers, config, context |
-| [`@strutvane/contracts`](https://github.com/vishwajit-vm/strutvane-contracts) | Shared types and wire protocols |
-| [`strutvane` / `@strutvane/cli`](https://github.com/vishwajit-vm/strutvane-cli) | Unified CLI |
-| [`@strutvane/devkit`](https://github.com/vishwajit-vm/strutvane-devkit) | SDK for installers, generators and plugins |
-| [`@strutvane/logs`](https://github.com/vishwajit-vm/strutvane-logs) | Zero-config logging + built-in log viewer (default) |
-| [`create-strutvane`](https://github.com/vishwajit-vm/create-strutvane) | Project starter |
+| [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) | The framework, including logging (`/log`) |
+| [`@strutvane/auth`](https://github.com/vishwajit-vm/strutvane-auth) | Sign-in, roles and teams: the actor your gate sees |
+| [`@strutvane/ui`](https://github.com/vishwajit-vm/strutvane-ui) | The React admin `<LogViewer>` fits into |
+| [`create-strutvane`](https://github.com/vishwajit-vm/create-strutvane) | Project starter (offers the log viewer, preselected) |
 
 ## Documentation
 
-- **Package specification:** [RFC-0004](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0004-logs-package.md) and [ADR-0015](https://github.com/vishwajit-vm/strutvane/tree/main/docs/adr)
-- **Ecosystem blueprint:** [strutvane/docs](https://github.com/vishwajit-vm/strutvane/tree/main/docs), starting with the [executive summary](https://github.com/vishwajit-vm/strutvane/blob/main/docs/00-executive-summary.md)
+- [ADR-0022](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0022-laravel-style-log-channels.md): logging in the framework, the viewer as its own package
+- [ADR-0015](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0015-logs-own-pipeline-per-process-files.md) and [RFC-0004](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0004-logs-package.md) (§6, the viewer)
+- The ecosystem blueprint: [strutvane/docs](https://github.com/vishwajit-vm/strutvane/tree/main/docs)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The quality gate is `corepack pnpm@12.18.0 run ci` (lint → typecheck → tests with coverage → build).
+See [CONTRIBUTING.md](CONTRIBUTING.md). npm only (npm 11.19+). The quality gate is `npm run ci` (lint → typecheck → tests with coverage → build).
 
 ## License
 
