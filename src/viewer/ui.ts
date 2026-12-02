@@ -12,6 +12,7 @@
  *
  * @module
  */
+import { LEVELS as LEVEL_NAMES } from '@strutvane/framework/log'
 
 /** Escape text for an HTML attribute value or text node. */
 export function escapeHtml(value: string): string {
@@ -56,8 +57,8 @@ li.row:hover{background:var(--row-hover)}
 .line{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .time{color:var(--muted);font-variant-numeric:tabular-nums;min-width:72px}
 .badge{font-size:11px;font-weight:700;text-transform:uppercase;padding:1px 6px;border-radius:4px;border:1px solid currentColor}
-.lvl-trace{color:var(--trace)}.lvl-debug{color:var(--debug)}.lvl-info{color:var(--info)}.lvl-warn{color:var(--warn)}
-.lvl-error{color:var(--error)}.lvl-fatal{color:var(--fatal);background:var(--fatal-bg);border-color:var(--fatal-bg)}
+.lvl-debug{color:var(--debug)}.lvl-info,.lvl-notice{color:var(--info)}.lvl-warning{color:var(--warn)}
+.lvl-error{color:var(--error)}.lvl-critical,.lvl-alert,.lvl-emergency{color:var(--fatal);background:var(--fatal-bg);border-color:var(--fatal-bg)}
 .msg{word-break:break-word;flex:1;min-width:200px}
 .rid{color:var(--muted);font-size:12px;font-family:ui-monospace,Consolas,monospace}
 details pre{margin:6px 0 2px;padding:8px;overflow:auto;background:var(--bg);border-radius:6px;font-size:12px;
@@ -81,6 +82,7 @@ const SCRIPT = `
   var $ = function (id) { return document.getElementById(id); };
   var rows = $('rows'), status = $('message'), more = $('more');
   var cursor = null, source = null, csrf = null, MAX_ROWS = 2000;
+  var LEVEL_COUNT = document.querySelectorAll('input[name=level]').length;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -125,7 +127,9 @@ const SCRIPT = `
     var p = new URLSearchParams();
     var levels = Array.prototype.filter.call(document.querySelectorAll('input[name=level]'), function (c) { return c.checked; })
       .map(function (c) { return c.value; });
-    if (levels.length && levels.length < 6) p.set('level', levels.join(','));
+    if (levels.length && levels.length < LEVEL_COUNT) p.set('level', levels.join(','));
+    var channel = $('channel').value;
+    if (channel) p.set('channel', channel);
     ['q', 'route', 'status', 'requestId'].forEach(function (k) { var v = $(k).value.trim(); if (v) p.set(k, v); });
     var from = $('from').value, to = $('to').value;
     if (from) p.set('from', new Date(from).toISOString());
@@ -174,6 +178,15 @@ const SCRIPT = `
     var list = $('files');
     api('files').then(function (body) {
       list.replaceChildren();
+      var select = $('channel'), chosen = select.value;
+      if (select.options.length <= 1 && Array.isArray(body.channels)) {
+        body.channels.forEach(function (name) {
+          var option = el('option', null, name);
+          option.value = String(name);
+          select.appendChild(option);
+        });
+        select.value = chosen;
+      }
       var days = [];
       body.files.forEach(function (f) { if (days.indexOf(f.day) === -1) days.push(f.day); });
       if (!days.length) list.appendChild(el('li', null, 'No log files yet.'));
@@ -187,7 +200,9 @@ const SCRIPT = `
         }
         ['ndjson', 'csv'].forEach(function (format) {
           var a = el('a', null, 'Download ' + format.toUpperCase());
-          a.href = base + '/api/download?day=' + encodeURIComponent(day) + '&format=' + format;
+          var channel = $('channel').value;
+          a.href = base + '/api/download?day=' + encodeURIComponent(day) + '&format=' + format +
+            (channel ? '&channel=' + encodeURIComponent(channel) : '');
           a.setAttribute('download', '');
           li.appendChild(a);
         });
@@ -240,7 +255,53 @@ const SCRIPT = `
 })();
 `
 
-const LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const
+// The eight RFC 5424 levels (ADR-0022), least severe first.
+const LEVELS = LEVEL_NAMES
+
+const LOGIN_STYLE = `
+:root{color-scheme:light dark;font:15px/1.5 system-ui,sans-serif}
+body{display:grid;place-items:center;min-height:100vh;margin:0;padding:0 16px}
+form{display:grid;gap:12px;width:min(100%,360px)}
+input{font:inherit;padding:8px;border:1px solid #888;border-radius:6px}
+button{font:inherit;padding:8px;border-radius:6px;border:0;background:#2f5bd3;color:#fff;cursor:pointer}
+.error{color:#c0362c;margin:0}`
+
+/**
+ * Render the sign-in form for token access. The token travels in the POST body only, never in the
+ * URL (where it would reach browser history, proxy logs and `Referer` headers). The page has no
+ * script; `basePath` must already be validated and is escaped regardless.
+ */
+export function renderLoginPage(options: {
+  readonly nonce: string
+  readonly basePath: string
+  readonly error: boolean
+}): string {
+  const nonce = escapeHtml(options.nonce)
+  const action = escapeHtml(`${options.basePath}/login`)
+  const error = options.error
+    ? '<p class="error" role="alert">That token did not open the viewer.</p>'
+    : ''
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Strutvane Logs: sign in</title>
+<style nonce="${nonce}">${LOGIN_STYLE}</style>
+</head>
+<body>
+<form method="post" action="${action}">
+<h1>Strutvane Logs</h1>
+${error}
+<label for="token">Viewer token (LOG_VIEWER_TOKEN)</label>
+<input id="token" name="token" type="password" autocomplete="current-password" required minlength="16">
+<button type="submit">Open the viewer</button>
+</form>
+</body>
+</html>
+`
+}
 
 /** Render the viewer page. `basePath` must already be validated; it is escaped regardless. */
 export function renderViewerPage(options: {
@@ -250,7 +311,7 @@ export function renderViewerPage(options: {
   const nonce = escapeHtml(options.nonce)
   const levelBoxes = LEVELS.map(
     (l) =>
-      `<label class="lvl-${l}" for="level-${l}"><span>${l}</span><input type="checkbox" name="level" id="level-${l}" value="${l}"${l === 'trace' || l === 'debug' ? '' : ' checked'}></label>`,
+      `<label class="lvl-${l}" for="level-${l}"><span>${l}</span><input type="checkbox" name="level" id="level-${l}" value="${l}"${l === 'debug' ? '' : ' checked'}></label>`,
   ).join('')
   return `<!doctype html>
 <html lang="en">
@@ -274,6 +335,7 @@ export function renderViewerPage(options: {
 <main>
 <form id="filters" class="filters" role="search">
 ${levelBoxes}
+<label for="channel"><span>Channel</span><select id="channel"><option value="">All channels</option></select></label>
 <label for="q"><span>Search</span><input id="q" type="search" maxlength="200" placeholder="text in message or fields"></label>
 <label for="route"><span>Route</span><input id="route" maxlength="200" placeholder="/invoices/:id"></label>
 <label for="status"><span>Status</span><input id="status" maxlength="3" size="4" placeholder="5xx"></label>

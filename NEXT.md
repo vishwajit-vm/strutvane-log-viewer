@@ -1,0 +1,133 @@
+# NEXT: log-viewer v2 (`v2/log-viewer`)
+
+## 2026-12-02: release preparation for `0.1.0` (plain 0.x)
+
+- Merged `origin/chore/copyright-holder` (decision #136: copyright holder, TRADEMARKS.md).
+- `@strutvane/framework` is a dev dependency again (`0.2.0-next.6`, npm `latest`, the first with `./log`);
+  peer and `strutvane.compat` `^0.2.0-next.6`. So plain `npm ci && npm run ci` works: no local
+  framework tarball overlay any more. The range does not accept framework 0.3.x: widen it (and re-test)
+  once 0.3.0 is out.
+- Changesets pre mode exited. First release under this name: **0.1.0** (decision: unreleased add-ons
+  start at 0.1.0; the never-published `0.2.0-next.0` entry is folded into 0.1.0). CHANGELOG keeps the
+  old `@strutvane/logs@0.1.0-next.0` entry below.
+- README status updated; example credentials in tests carry `// trufflehog:ignore`.
+- Plain `npm ci` then `npm run ci` 3x in a row (no framework overlay), all exit 0: 11 files, 289 tests, coverage 95.67 / 93.7 / 92.88 / 97.27.
+- PR to `main` from the single-commit branch `release/0.1.0`; not merged (the lead merges after the npm
+  trusted publisher for `@strutvane/log-viewer` is set).
+
+## 2026-11-27: tenant isolation and access hardening (committed in d1139fe)
+
+Paused 2026-11-27 at the coordinator's request: all work below is complete and saved; no test run or container is active.
+
+Left as uncommitted files on purpose (the project lead's instruction for the day: no commit, no
+push; the active git identity was not the personal one). Commit them with the personal identity.
+
+### Done
+- **Platform-only gate.** `platformGate()` (root entry and `/provider`): refuses anonymous callers
+  and every actor with a `tenantId`; a platform actor needs `system.logs` from the app's
+  PermissionProvider (`LOG_VIEWER_PERMISSION`), or the platform `admin` role when none is bound.
+  The provider now hands `PermissionProviderToken` to the gate (`ViewerAuthContext.permissions`).
+  Installer template, README, provider/handler/index docs use it instead of `roles.includes('admin')`.
+- **Tenant isolation in the handler**, independent of the gate and of `scopeRecords`: an actor with
+  a `tenantId` (an empty string counts) reads only records whose `tenantId` is its own (records,
+  download, tail), sees days instead of file names, and gets 403 on `clear`.
+  `scopeRecords(request, { actor, ip, permissions })` now gets the caller and can only narrow
+  (AND-ed after the tenant filter). The `x-tenant` header example is gone from the tests.
+- **Token only in a header or a POST body.** `?token=` is ignored everywhere. New `GET /login`
+  (form, CSP `form-action 'self'`, no script) and `POST /login` (form or JSON body, 4 KB cap,
+  same-origin checks); an unauthenticated page GET shows the form (401). `decideAccess`'s 4th
+  parameter is now the posted login token; the 5th is `{ actor, permissions }`.
+- **Audit by default.** Audit events carry `actorId`, `tenantId`, `mode`, `scoped`, `format`; the
+  provider writes them to the framework logger (`auditToLogger(LoggerToken)`, `info` for a
+  download, `warn` for a clear) unless the app sets `onAudit`.
+- **CSV formula guard** also catches leading whitespace (spaces, NBSP, U+202F, U+2000 block,
+  U+3000, BOM, zero-width) before `=` `+` `-` `@`, and the full-width triggers.
+- **Lockfile and install scripts:** `npm ci` failed on this branch (lockfile without the now
+  published framework peer, and esbuild's install scripts not approved). `package.json` got the
+  same `allowScripts` as auth/ui/health/redis, and `package-lock.json` was regenerated with
+  `npm install` (framework peer 0.2.0-next.2 from npm).
+- `.github/ISSUE_TEMPLATE/feature_request.yml` reformatted (Biome failed on it).
+- Changeset `.changeset/platform-only-gate.md` (minor, lists the one breaking change).
+
+### Results (re-run by this session, Windows, Node 24.21, npm 11.19)
+- `npm ci` + overlay + `npm run ci` **3× green in a row**: 289 tests / 11 files each run;
+  coverage 95.67 / 93.62-93.7 / 92.88 / 97.27 (stmts / branches / funcs / lines).
+- New tests: `test/viewer-tenancy.test.ts` (the matrix: platform admin, tenant-A admin, tenant-A
+  user, anonymous × records, download, tail, files, clear, over two tenants plus platform records
+  and look-alike tenant ids; under `platformGate()`, a role-only gate, an allow-all gate,
+  `scopeRecords` variants and the bearer token; PermissionProvider allow/deny/throw), 
+  `test/csv.test.ts` (formula cells as a class, with a property test), login-route and provider
+  tests (permissions handed to the gate, default audit to the logger, app hook replaces it).
+
+### Failures / caveats
+- The published framework (0.2.0-next.2) has **no `./log` subpath**, so the gate runs on a local
+  framework build: `npm ci`, then `npm install --no-save --ignore-scripts <tgz>` of a framework
+  build that has `src/logging` (its `dist` matches the `v2/app-runtime` worktree build,
+  version 0.2.0-next.2). Plain `npm ci`
+  alone gives a tree whose typecheck fails until the framework ships `./log`.
+- Not run: publint/attw/check scripts, a `security-reviewer` pass on this diff, the installer e2e.
+
+### Next
+1. Commit these files (personal identity) on `v2/log-viewer`, with the changeset.
+2. When the framework release with `./log` is on npm: bump the peer/dev range if needed,
+   `npm install`, then plain `npm ci && npm run ci` 3×.
+3. Ask `@strutvane/auth` to ship a `system.logs` permission (or document granting it) for platform
+   roles; check its actor for platform users has no `tenantId`.
+4. Items 2-4 below still stand.
+
+## Done
+- **Tooling** (`b3c62e0`): synced from strutvane-tooling, npm only (`.npmrc`, `devEngines`), pnpm
+  files and the retired `workspace-packages.mjs` removed.
+- **Code** (`f18f158`):
+  - Removed the pipeline (now `@strutvane/framework/log`, branch `v2/logging` f3e28b8): config,
+    channels, levels, formats, redaction, queue, sinks, transports, files, shutdown, SSRF client,
+    `log:*` commands, and their tests.
+  - Viewer kept, imports only the framework's public subpaths. Root entry = the viewer.
+  - Read API: downloads merge processes and rotation parts by time (`readDayLines`, bounded
+    `readLinesForward`); `?channel=` filter on records, files, downloads and tail (channel names in
+    `/api/files`); lowercase problem `code` on every error; `authorize(request, { actor, ip })`;
+    `LOG_VIEWER_TOKEN` (was `LOGS_VIEWER_TOKEN`), cookie `sv_log_viewer_session`; HTML page gets a
+    channel select (and its level-count bug for 8 levels is fixed).
+  - Provider for the framework 0.2 Application: `http.onRequest` (`logViewer.serve`, after
+    `auth.identity`), `LogManagerToken` for dir and channels, `config('logViewer')`,
+    `LogViewerGateToken`. No logger binding, no request logging.
+  - Installer (`strutvane.installer` → `./dist/installer.mjs`): `config/log-viewer.ts`,
+    `config/index.ts`, `.env` keys, `bootstrap/providers.ts` (own reversible patch; devkit
+    `registerProvider` only for `strutvane.config.ts` apps).
+  - `./react`: `<LogViewer>` + `createLogViewerClient` (browser-safe).
+  - Request-logging adapters kept, deprecated (README), default logger = `createLogManager` from
+    `.env` with shutdown drain.
+- **Version** (`e21e534`): `0.2.0-next.0` via `changeset version` (pre `next`) from the 0.1.0 base;
+  the old pipeline changesets dropped (they ship in the framework).
+- **Docs**: README (users), CLAUDE.md, CHANGELOG, RELEASE-READINESS.md rows, this file.
+
+## How it was verified
+- Framework: `v2/logging` f3e28b8 packed in a scratchpad worktree (`npm ci && npx tsdown && npm pack`),
+  installed with `npm install --no-save --ignore-scripts <tgz>`; lockfile generated without the
+  framework (it is not on npm), so `npm ci` fails until it is.
+- `npm run ci` 3× green in a row at `e21e534` (Windows, Node 24.21): 163 tests / 9 files, coverage
+  95.73/93.96/92.82/97.35 *(agent-reported)*.
+- `check-code-rules.mjs`, `check-deps.mjs`, `check-package.mjs` (45 files), `publint --strict`
+  0.3.25, `attw --profile esm-only` 0.18.5, `npm audit --omit=dev` (0).
+
+## Next
+1. After `@strutvane/framework` 0.2.0-next.0 is on npm: `npm install`, commit the lockfile, then
+   `npm ci && npm run ci` 3×.
+2. Installer e2e in a real skeleton app: `node strut add log-viewer`, boot, open the page, then
+   `node strut remove log-viewer` (R6). Check the framework's CSRF check lets the page's
+   same-origin `POST /api/clear` through (it should: same-origin requests pass `verifyCsrf`).
+3. R3: a written threat model and a `security-reviewer` pass.
+4. Hub follow-ups (not this repo): tooling manifest target `logs` → rename when the local folder is
+   renamed; docs-site page; catalogue data.
+
+## Decisions for the project lead
+- **Request logging:** the framework 0.2 has none, so the adapters stay here, deprecated. Proposal:
+  add request logging to the framework (middleware on the HTTP kernel) and drop the adapters here.
+- **Env name:** `LOG_VIEWER_TOKEN` replaces `LOGS_VIEWER_TOKEN` (no fallback, nothing is published).
+- **Gate:** a container token (`LogViewerGateToken`), because the framework has no ability registry
+  (`Gate::define`) yet; switch to a framework gate when one exists.
+- **Installer target:** the framework devkit's `registerProvider` edits `strutvane.config.ts`, but the
+  v2 skeleton lists providers in `bootstrap/providers.ts`. This package patches that file itself;
+  the devkit should learn it (then remove `src/install/patch.ts`'s provider half).
+- **Manifest block:** `strutvane` = `id`, `name`, `description`, `category`, `tags`, `compat`,
+  `installer`, `docs` (blueprint §3.3); no schema exists yet to check it against.

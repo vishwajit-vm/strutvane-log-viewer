@@ -36,7 +36,7 @@ import { createTailStream } from '../src/viewer/tail.ts'
 import { escapeHtml, renderViewerPage } from '../src/viewer/ui.ts'
 import { sleep, tempDir } from './helpers.ts'
 
-const TOKEN = 'correct-horse-battery-staple'
+const TOKEN = 'correct-horse-battery-staple' // trufflehog:ignore
 const NOW = Date.parse('2026-11-14T12:00:00.000Z')
 const BASE = 'http://localhost:3000/_strutvane/logs'
 const cleanups: Array<() => void> = []
@@ -53,7 +53,7 @@ function fixture(): string {
   const t = tempDir()
   cleanups.push(t.cleanup)
   writeFileSync(
-    join(t.dir, '2026-11-13.ndjson'),
+    join(t.dir, 'strutvane-2026-11-13.log'),
     line({ time: '2026-11-13T09:00:00.000Z', msg: 'yesterday', tenantId: 'acme' }) +
       line({
         time: '2026-11-13T09:30:00.000Z',
@@ -63,7 +63,7 @@ function fixture(): string {
       }),
   )
   writeFileSync(
-    join(t.dir, '2026-11-14.ndjson'),
+    join(t.dir, 'strutvane-2026-11-14.log'),
     line({
       time: '2026-11-14T10:00:00.000Z',
       msg: 'GET /invoices 200',
@@ -89,7 +89,7 @@ function fixture(): string {
       line({
         time: '2026-11-14T10:03:00.000Z',
         msg: 'foreign',
-        fields: { password: 'hunter2', note: 'Bearer abcdefghijklmnop' },
+        fields: { password: 'hunter2', note: 'Bearer abcdefghijklmnop' }, // trufflehog:ignore
       }) +
       'not json\n' +
       '{"time":"2026-11-14T10:04:00.000Z","level":"info","msg":"partial',
@@ -129,14 +129,14 @@ describe('access control', () => {
   })
 
   test('token mode: bearer works, wrong or missing token is 401', async () => {
-    const v = createViewerHandler({ dir: fixture(), env: { LOGS_VIEWER_TOKEN: TOKEN } })
+    const v = createViewerHandler({ dir: fixture(), env: { LOG_VIEWER_TOKEN: TOKEN } })
     const ok = await v.fetch(
       new Request(`${BASE}/api/files`, { headers: { authorization: `Bearer ${TOKEN}` } }),
     )
     expect(ok.status).toBe(200)
     const wrong = await v.fetch(
       new Request(`${BASE}/api/files`, {
-        headers: { authorization: 'Bearer nope-nope-nope-nope' },
+        headers: { authorization: 'Bearer nope-nope-nope-nope' }, // trufflehog:ignore
       }),
     )
     expect(wrong.status).toBe(401)
@@ -144,10 +144,12 @@ describe('access control', () => {
     expect((await v.fetch(new Request(`${BASE}/api/files`))).status).toBe(401)
   })
 
-  test('token login: ?token= on the page sets an HttpOnly SameSite=Strict cookie and redirects to a clean URL', async () => {
+  test('token login: POST /login sets an HttpOnly SameSite=Strict cookie and redirects to the page', async () => {
     let now = NOW
     const v = createViewerHandler({ dir: fixture(), token: TOKEN, env: {}, now: () => now })
-    const login = await v.fetch(new Request(`https://app.test/_strutvane/logs/?token=${TOKEN}`))
+    const post = (url: string, body: string, type = 'application/x-www-form-urlencoded') =>
+      new Request(url, { method: 'POST', headers: { 'content-type': type }, body })
+    const login = await v.fetch(post('https://app.test/_strutvane/logs/login', `token=${TOKEN}`))
     expect(login.status).toBe(303)
     expect(login.headers.get('location')).toBe('/_strutvane/logs')
     const cookie = login.headers.get('set-cookie') ?? ''
@@ -161,10 +163,30 @@ describe('access control', () => {
       (await v.fetch(new Request(`${BASE}/api/files`, { headers: { cookie: value } }))).status,
     ).toBe(200)
 
-    // ?token= is only accepted on the page, never on the API.
-    expect((await v.fetch(new Request(`${BASE}/api/files?token=${TOKEN}`))).status).toBe(401)
-    // A wrong token on the page doesn't log in.
-    expect((await v.fetch(new Request(`${BASE}/?token=wrong-wrong-wrong-wrong`))).status).toBe(401)
+    // JSON bodies work too.
+    const json = await v.fetch(
+      post(`${BASE}/login`, JSON.stringify({ token: TOKEN }), 'application/json'),
+    )
+    expect(json.status).toBe(303)
+    expect(json.headers.get('set-cookie')).toContain(SESSION_COOKIE)
+    // The token is never read from a URL: not on the page, not on the API, not on /login.
+    for (const url of [
+      `${BASE}/?token=${TOKEN}`,
+      `${BASE}/api/files?token=${TOKEN}`,
+      `${BASE}/login?token=${TOKEN}`,
+    ]) {
+      const res = await v.fetch(new Request(url))
+      expect(res.headers.get('set-cookie'), url).toBeNull()
+      expect(res.status, url).not.toBe(303)
+    }
+    const queryPost = await v.fetch(post(`${BASE}/login?token=${TOKEN}`, ''))
+    expect(queryPost.headers.get('set-cookie')).toBeNull()
+    expect(queryPost.status).toBe(400)
+    // A wrong token doesn't log in: the form again, 401, no cookie.
+    const wrong = await v.fetch(post(`${BASE}/login`, 'token=wrong-wrong-wrong-wrong')) // trufflehog:ignore
+    expect(wrong.status).toBe(401)
+    expect(wrong.headers.get('set-cookie')).toBeNull()
+    expect(await wrong.text()).toContain('did not open the viewer')
     // Sessions expire.
     now += 9 * 60 * 60 * 1000
     expect(
@@ -172,9 +194,146 @@ describe('access control', () => {
     ).toBe(401)
     // Plain-HTTP logins don't set Secure.
     const http = await createViewerHandler({ dir: fixture(), token: TOKEN, env: {} }).fetch(
-      new Request(`${BASE}/?token=${TOKEN}`),
+      post(`${BASE}/login`, `token=${TOKEN}`),
     )
     expect(http.headers.get('set-cookie')).not.toMatch(/Secure/)
+  })
+
+  test('the login route: form on GET, same-origin POST only, bounded body, closed where no token can open it', async () => {
+    const v = createViewerHandler({ dir: fixture(), token: TOKEN, env: {}, now: () => NOW })
+    // The page without credentials shows the sign-in form (401), the API a problem (401).
+    const page = await v.fetch(new Request(`${BASE}/`))
+    expect(page.status).toBe(401)
+    expect(page.headers.get('content-type')).toContain('text/html')
+    const html = await page.text()
+    expect(html).toContain('method="post"')
+    expect(html).toContain('action="/_strutvane/logs/login"')
+    expect(page.headers.get('content-security-policy')).toContain("form-action 'self'")
+    const form = await v.fetch(new Request(`${BASE}/login`))
+    expect(form.status).toBe(200)
+    // Cross-origin and cross-site posts are refused.
+    const cross = await v.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: 'https://evil.test',
+        },
+        body: `token=${TOKEN}`,
+      }),
+    )
+    expect(cross.status).toBe(403)
+    const site = await v.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'sec-fetch-site': 'cross-site',
+        },
+        body: `token=${TOKEN}`,
+      }),
+    )
+    expect(site.status).toBe(403)
+    // Other content types, oversized bodies and other methods.
+    const text = await v.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: TOKEN,
+      }),
+    )
+    expect(text.status).toBe(415)
+    const big = await v.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `token=${'x'.repeat(5000)}`,
+      }),
+    )
+    expect(big.status).toBe(413)
+    const badJson = await v.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{',
+      }),
+    )
+    expect(badJson.status).toBe(400)
+    const put = await v.fetch(new Request(`${BASE}/login`, { method: 'PUT' }))
+    expect(put.status).toBe(405)
+    // Already signed in (bearer): GET /login goes straight to the page.
+    const signedIn = await v.fetch(
+      new Request(`${BASE}/login`, { headers: { authorization: `Bearer ${TOKEN}` } }),
+    )
+    expect(signedIn.status).toBe(303)
+
+    // No token configured, or the app's gate decides: /login doesn't exist.
+    const closed = createViewerHandler({ dir: fixture(), env: {} })
+    expect((await closed.fetch(new Request(`${BASE}/login`))).status).toBe(404)
+    const gated = createViewerHandler({
+      dir: fixture(),
+      env: {},
+      token: TOKEN,
+      authorize: () => false,
+    })
+    expect((await gated.fetch(new Request(`${BASE}/login`))).status).toBe(404)
+    expect(
+      (
+        await gated.fetch(
+          new Request(`${BASE}/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: `token=${TOKEN}`,
+          }),
+        )
+      ).status,
+    ).toBe(404)
+    // Outside the IP allow-list: 404 for the form and the post.
+    const listed = createViewerHandler({
+      dir: fixture(),
+      env: {},
+      token: TOKEN,
+      ipAllowList: ['10.0.0.0/8'],
+    })
+    expect((await listed.fetch(new Request(`${BASE}/login`), { ip: '192.0.2.1' })).status).toBe(404)
+    expect(
+      (
+        await listed.fetch(
+          new Request(`${BASE}/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: `token=${TOKEN}`,
+          }),
+          { ip: '192.0.2.1' },
+        )
+      ).status,
+    ).toBe(404)
+    // Local development on loopback is already open: a post just goes to the page.
+    const local = createViewerHandler({ dir: fixture(), env: { APP_ENV: 'local' }, token: TOKEN })
+    const localPost = await local.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `token=${TOKEN}`,
+      }),
+      { ip: '127.0.0.1' },
+    )
+    expect(localPost.status).toBe(303)
+    expect(localPost.headers.get('set-cookie')).toBeNull()
+    // Local development reached from Docker/WSL (non-loopback peer): the form is offered, and the
+    // token opens it.
+    const docker = await local.fetch(new Request(`${BASE}/login`), { ip: '172.18.0.1' })
+    expect(docker.status).toBe(200)
+    const dockerPost = await local.fetch(
+      new Request(`${BASE}/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `token=${TOKEN}`,
+      }),
+      { ip: '172.18.0.1' },
+    )
+    expect(dockerPost.status).toBe(303)
+    expect(dockerPost.headers.get('set-cookie')).toContain(SESSION_COOKIE)
   })
 
   test('forged and tampered session cookies are rejected', async () => {
@@ -197,10 +356,10 @@ describe('access control', () => {
   })
 
   test('short tokens: an explicit one throws, one from the environment keeps the viewer closed', async () => {
-    expect(() => createViewerHandler({ token: 'short', env: {} })).toThrow(TypeError)
-    const v = createViewerHandler({ dir: fixture(), env: { LOGS_VIEWER_TOKEN: 'short' } })
+    expect(() => createViewerHandler({ token: 'short', env: {} })).toThrow(TypeError) // trufflehog:ignore
+    const v = createViewerHandler({ dir: fixture(), env: { LOG_VIEWER_TOKEN: 'short' } }) // trufflehog:ignore
     expect(
-      (await v.fetch(new Request(BASE, { headers: { authorization: 'Bearer short' } }))).status,
+      (await v.fetch(new Request(BASE, { headers: { authorization: 'Bearer short' } }))).status, // trufflehog:ignore
     ).toBe(404)
     expect(validateToken('', 'x')).toBeUndefined()
   })
@@ -268,7 +427,7 @@ describe('access control', () => {
           policy,
           new Request(`${BASE}/?token=${TOKEN}`, { method: 'POST' }),
           undefined,
-          true,
+          undefined,
         )
       ).kind,
     ).toBe('unauthenticated')
@@ -358,7 +517,10 @@ describe('reading records', () => {
     )) as {
       files: Array<{ name: string; day: string; size: number }>
     }
-    expect(files.map((f) => f.name)).toEqual(['2026-11-14.ndjson', '2026-11-13.ndjson'])
+    expect(files.map((f) => f.name)).toEqual([
+      'strutvane-2026-11-14.log',
+      'strutvane-2026-11-13.log',
+    ])
     expect(files[0]?.size).toBeGreaterThan(0)
   })
 
@@ -452,13 +614,13 @@ describe('reading records', () => {
     expect(page.records.length + rest.records.length).toBe(6)
   })
 
-  test('a cursor naming a deleted file continues with older files', async () => {
+  test('a cursor naming a day that is gone continues with older days', async () => {
     const dir = fixture()
     const page = await readPage({
       dir,
       query: {},
       limit: 100,
-      cursor: { file: '2026-11-14.w9.ndjson', before: 3 },
+      cursor: { group: '2026-11-15', positions: [['strutvane-2026-11-15.worker-9.log', 3]] },
     })
     expect(page.records.map((r) => r.msg)).toEqual([
       'foreign',
@@ -471,17 +633,15 @@ describe('reading records', () => {
   })
 
   test('cursors are validated: traversal, wrong shapes and oversized values are rejected', () => {
-    expect(decodeCursor(encodeCursor({ file: '2026-11-14.ndjson', before: 3 }))).toEqual({
-      file: '2026-11-14.ndjson',
-      before: 3,
-    })
+    const cursor = { group: '2026-11-14', positions: [['strutvane-2026-11-14.log', 3]] as const }
+    expect(decodeCursor(encodeCursor(cursor))).toEqual(cursor)
     const enc = (v: unknown): string => Buffer.from(JSON.stringify(v)).toString('base64url')
     for (const bad of [
       enc(['../../etc/passwd', 1]),
-      enc(['2026-11-14.ndjson', -1]),
-      enc(['2026-11-14.ndjson', 1.5]),
+      enc(['strutvane-2026-11-14.log', -1]),
+      enc(['strutvane-2026-11-14.log', 1.5]),
       enc({ file: 'x' }),
-      enc(['2026-11-14.ndjson']),
+      enc(['strutvane-2026-11-14.log']),
       'x'.repeat(600),
       '!!',
       Buffer.from('not json').toString('base64url'),
@@ -492,22 +652,35 @@ describe('reading records', () => {
 
   test('tenant scoping: a scoped request sees only its records, in search, download and tail', async () => {
     const dir = fixture()
+    // The scope comes from the signed-in actor (never from a client header).
     const v = viewer(dir, {
-      scopeRecords: (r) => {
-        const tenant = r.headers.get('x-tenant')
-        return tenant ? (rec) => rec.tenantId === tenant : undefined
-      },
+      scopeRecords: (_request, { actor }) =>
+        actor?.attrs['region'] === 'acme-only' ? (rec) => rec.tenantId === 'acme' : undefined,
     })
-    const scoped = { headers: { 'x-tenant': 'acme' } }
-    const { records } = await body(await v.fetch(new Request(`${BASE}/api/records`, scoped)))
+    const actor = {
+      id: 'u1',
+      type: 'user' as const,
+      roles: ['ops'],
+      attrs: { region: 'acme-only' },
+    }
+    const scoped = { actor }
+    const { records } = await body(await v.fetch(new Request(`${BASE}/api/records`), scoped))
     expect(new Set(records?.map((r) => r.tenantId))).toEqual(new Set(['acme']))
     // Asking for another tenant explicitly still returns nothing.
     const other = await body(
-      await v.fetch(new Request(`${BASE}/api/records?tenantId=globex`, scoped)),
+      await v.fetch(new Request(`${BASE}/api/records?tenantId=globex`), scoped),
     )
     expect(other.records).toEqual([])
+    // A client header has no say in the scope.
+    const forged = await body(
+      await v.fetch(
+        new Request(`${BASE}/api/records`, { headers: { 'x-tenant': 'globex' } }),
+        scoped,
+      ),
+    )
+    expect(new Set(forged.records?.map((r) => r.tenantId))).toEqual(new Set(['acme']))
     const dl = await (
-      await v.fetch(new Request(`${BASE}/api/download?day=2026-11-14`, scoped))
+      await v.fetch(new Request(`${BASE}/api/download?day=2026-11-14`), scoped)
     ).text()
     expect(dl).not.toContain('globex')
     expect(dl).toContain('acme')
@@ -555,7 +728,7 @@ describe('download', () => {
     const t = tempDir()
     cleanups.push(t.cleanup)
     writeFileSync(
-      join(t.dir, '2026-11-14.ndjson'),
+      join(t.dir, 'strutvane-2026-11-14.log'),
       line({ msg: '=HYPERLINK("http://evil","x")' }) + line({ msg: 'a,"b"' }),
     )
     const res = await viewer(t.dir).fetch(
@@ -587,7 +760,7 @@ describe('download', () => {
     const t = tempDir()
     cleanups.push(t.cleanup)
     writeFileSync(
-      join(t.dir, '2026-11-14.ndjson'),
+      join(t.dir, 'strutvane-2026-11-14.log'),
       Array.from({ length: 2_000 }, (_, i) => line({ i, pad: 'p'.repeat(100) })).join(''),
     )
     const res = await viewer(t.dir).fetch(new Request(`${BASE}/api/download?day=2026-11-14`))
@@ -638,26 +811,30 @@ describe('clear', () => {
       },
     )
     expect(res.status).toBe(200)
-    expect((await body(res)).deleted).toEqual(['2026-11-13.ndjson'])
-    expect(readdirSync(dir).sort()).toEqual(['2026-11-14.ndjson', 'secrets.env'])
-    expect(events[0]).toMatchObject({ action: 'clear', deleted: ['2026-11-13.ndjson'], ip: '::1' })
+    expect((await body(res)).deleted).toEqual(['strutvane-2026-11-13.log'])
+    expect(readdirSync(dir).sort()).toEqual(['secrets.env', 'strutvane-2026-11-14.log'])
+    expect(events[0]).toMatchObject({
+      action: 'clear',
+      deleted: ['strutvane-2026-11-13.log'],
+      ip: '::1',
+    })
   })
 
   test('`before` is honoured but capped at today', async () => {
     const dir = fixture()
-    writeFileSync(join(dir, '2026-11-01.ndjson'), line({}))
-    mkdirSync(join(dir, '2026-11-02.ndjson')) // undeletable: skipped
+    writeFileSync(join(dir, 'strutvane-2026-11-01.log'), line({}))
+    mkdirSync(join(dir, 'strutvane-2026-11-02.log')) // undeletable: skipped
     const v = viewer(dir)
     const token = await csrf(v)
     const first = await body(
       await v.fetch(post({ 'x-csrf-token': token }, { confirm: 'DELETE', before: '2026-11-05' })),
     )
-    expect(first.deleted).toEqual(['2026-11-01.ndjson'])
+    expect(first.deleted).toEqual(['strutvane-2026-11-01.log'])
     const second = await body(
       await v.fetch(post({ 'x-csrf-token': token }, { confirm: 'DELETE', before: '2099-01-01' })),
     )
-    expect(second.deleted).toEqual(['2026-11-13.ndjson'])
-    expect(existsSync(join(dir, '2026-11-14.ndjson'))).toBe(true)
+    expect(second.deleted).toEqual(['strutvane-2026-11-13.log'])
+    expect(existsSync(join(dir, 'strutvane-2026-11-14.log'))).toBe(true)
   })
 
   test('CSRF: missing or wrong token, cross-origin and cross-site requests are refused', async () => {
@@ -672,7 +849,7 @@ describe('clear', () => {
     ]
     for (const [headers, status] of cases)
       expect((await v.fetch(post(headers))).status).toBe(status)
-    expect(readdirSync(dir)).toContain('2026-11-13.ndjson') // nothing was deleted
+    expect(readdirSync(dir)).toContain('strutvane-2026-11-13.log') // nothing was deleted
     // A different viewer instance has a different CSRF token.
     expect((await viewer(dir).fetch(post({ 'x-csrf-token': token }))).status).toBe(403)
   })
@@ -728,10 +905,16 @@ describe('live tail', () => {
     const decoder = new TextDecoder()
     let text = ''
     const deadline = Date.now() + 5_000
+    // Keep one read outstanding across timeouts: racing a fresh read() each time would drop the
+    // chunk that an abandoned read later resolves with.
+    let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined
     while (!until(text) && Date.now() < deadline) {
-      const r = await Promise.race([reader.read(), sleep(100).then(() => undefined)])
-      if (r?.done) break
-      if (r?.value) text += decoder.decode(r.value)
+      pending ??= reader.read()
+      const r = await Promise.race([pending, sleep(100).then(() => undefined)])
+      if (r === undefined) continue
+      pending = undefined
+      if (r.done) break
+      text += decoder.decode(r.value)
     }
     await reader.cancel()
     return text
@@ -740,7 +923,7 @@ describe('live tail', () => {
   test('streams only new, complete, filtered records; follows rotation; never sends torn lines', async () => {
     const t = tempDir()
     cleanups.push(t.cleanup)
-    const file = join(t.dir, '2026-11-14.ndjson')
+    const file = join(t.dir, 'strutvane-2026-11-14.log')
     writeFileSync(file, line({ msg: 'already there' }))
     let closed = 0
     const stream = createTailStream({
@@ -748,7 +931,6 @@ describe('live tail', () => {
       query: { levels: new Set(['info']) },
       pollMs: 20,
       heartbeatMs: 30,
-      now: () => NOW,
       onClose: () => closed++,
     })
     const done = readEvents(stream, (text) => text.includes('rotated') && text.includes(': ping'))
@@ -763,7 +945,7 @@ describe('live tail', () => {
     await sleep(60)
     appendFileSync(file, ' done"}\n')
     await sleep(60)
-    writeFileSync(join(t.dir, '2026-11-14-1.ndjson'), line({ msg: 'rotated' }))
+    writeFileSync(join(t.dir, 'strutvane-2026-11-14-2.log'), line({ msg: 'rotated' }))
     const text = await done
     expect(text).toContain(': connected')
     expect(text).not.toContain('already there')
@@ -779,9 +961,9 @@ describe('live tail', () => {
   test('a truncated (cleared and recreated) file is re-read from the start', async () => {
     const t = tempDir()
     cleanups.push(t.cleanup)
-    const file = join(t.dir, '2026-11-14.ndjson')
+    const file = join(t.dir, 'strutvane-2026-11-14.log')
     writeFileSync(file, line({ msg: 'x'.repeat(500) }))
-    const stream = createTailStream({ dir: t.dir, query: {}, pollMs: 20, now: () => NOW })
+    const stream = createTailStream({ dir: t.dir, query: {}, pollMs: 20 })
     const done = readEvents(stream, (text) => text.includes('after truncate'))
     await sleep(60)
     writeFileSync(file, line({ msg: 'after truncate' }))
@@ -826,14 +1008,13 @@ describe('live tail', () => {
   test('large appends are read in bounded chunks', async () => {
     const t = tempDir()
     cleanups.push(t.cleanup)
-    const file = join(t.dir, '2026-11-14.ndjson')
+    const file = join(t.dir, 'strutvane-2026-11-14.log')
     writeFileSync(file, '')
     const stream = createTailStream({
       dir: t.dir,
       query: {},
       pollMs: 10,
       maxReadBytes: 256,
-      now: () => NOW,
     })
     const done = readEvents(stream, (text) => text.includes('"n":49'))
     await sleep(30)

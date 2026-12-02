@@ -1,13 +1,23 @@
 /**
  * CSV export that is safe to open in spreadsheet apps.
  *
- * **CSV injection:** a cell starting with `=`, `+`, `-`, `@`, tab or carriage return can run as a
- * formula in Excel, LibreOffice or Google Sheets. Log text comes from users (paths, messages), so
- * such cells get a leading `'`, which spreadsheets show as plain text (OWASP guidance).
+ * **Formula cells:** a cell starting with `=`, `+`, `-`, `@`, tab or carriage return can run as a
+ * formula in Excel, LibreOffice or Google Sheets. Spreadsheets also skip leading whitespace before
+ * deciding, so `" =1+1"` or a no-break space before `=` counts too. Log text comes from users
+ * (paths, messages), so such cells get a leading `'`, which spreadsheets show as plain text (OWASP
+ * guidance).
  *
  * @module
  */
 import type { ViewerRecord } from './filters.ts'
+
+/**
+ * A cell a spreadsheet may read as a formula: tab or carriage return first, or `=` `+` `-` `@`
+ * (and their full-width forms) after any run of whitespace. `\s` covers spaces, no-break spaces
+ * (U+00A0, U+202F), the U+2000 block, U+3000 and the BOM; the zero-width characters are added.
+ */
+const FORMULA_START =
+  /^(?:[\t\r]|[\s\u{200B}-\u{200D}\u{2060}]*[=+\-@\u{FF1D}\u{FF0B}\u{FF0D}\u{FF20}])/u
 
 /** The exported columns, in order. Objects (`fields`, `err`) are written as JSON. */
 export const CSV_COLUMNS: readonly string[] = Object.freeze([
@@ -31,7 +41,7 @@ export function csvCell(value: unknown): string {
       : typeof value === 'object'
         ? JSON.stringify(value)
         : String(value)
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+  if (FORMULA_START.test(text)) text = `'${text}`
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
 }
 
