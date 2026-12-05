@@ -1,13 +1,19 @@
 /**
  * Who may open the log viewer (RFC-0004 §6). Logs are sensitive even after redaction (ids, routes,
- * error messages, timing), so access is **closed by default** and checked on every request.
+ * error messages, timing), and one app's log files hold **every tenant's** records, so access is
+ * **closed by default** and checked on every request.
  *
  * Decision order:
  *
  * 1. **IP allow-list** (optional, all modes): a client outside it gets a 404.
- * 2. **`authorize(request)`** (if provided) is the only rule. `true` allows; `false` or a thrown
- *    error hides the viewer (404). Use it to plug in your own auth (e.g. "admins only").
- * 3. **Local development** (`APP_ENV=local`): allowed, so `pnpm dev` just works, but only when the
+ * 2. **`authorize(request, { actor, ip, permissions })`** (if provided) is the only rule: the gate
+ *    the app grants. Only a literal `true` allows; `false`, anything else or a thrown error hides
+ *    the viewer (404). Inside a Strutvane app `actor` is the signed-in user that `@strutvane/auth`
+ *    (or any identity provider on the `http.onRequest` hook) resolved. Use {@link platformGate}:
+ *    it admits only **platform** actors (no `tenantId`) holding the `system.logs` permission (or,
+ *    without a PermissionProvider, a platform `admin` role). A tenant's own `admin` is a tenant
+ *    role and never qualifies.
+ * 3. **Local development** (`APP_ENV=local`): allowed, so `npm run dev` just works, but only when the
  *    request is addressed to a loopback host (`localhost`, `127.0.0.1` or `[::1]`, any port) in
  *    both the `Host` header and the URL. A page on another site can make a browser send requests
  *    to a local server under its own host name (DNS rebinding); those carry a foreign `Host` and
@@ -15,12 +21,17 @@
  *    (`127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`): a dev server bound to `0.0.0.0` must not open the
  *    viewer to another machine that simply sends `Host: localhost`. When the peer is unknown,
  *    only the host check applies, because some runtimes and adapters don't expose the socket
- *    peer; refusing there would break `pnpm dev` while the `Host` check still blocks rebinding.
- * 4. **Viewer token** (`LOGS_VIEWER_TOKEN`, at least 16 characters), in every mode, so a dev
+ *    peer; refusing there would break `npm run dev` while the `Host` check still blocks rebinding.
+ * 4. **Viewer token** (`LOG_VIEWER_TOKEN`, at least 16 characters), in every mode, so a dev
  *    server reached through Docker, WSL or a VM (a non-loopback peer) can still be opened: allowed with
- *    `Authorization: Bearer <token>` or a signed session cookie. Opening the page once with
- *    `?token=<token>` sets the cookie (HttpOnly, SameSite=Strict, 8 h) and redirects to a clean URL.
+ *    `Authorization: Bearer <token>` or a signed session cookie. The cookie (HttpOnly,
+ *    SameSite=Strict, 8 h) comes from `POST <basePath>/login` with the token in the body (the page
+ *    shows a sign-in form). The token is never read from the URL: query strings end up in browser
+ *    history, proxy logs and `Referer` headers.
  * 5. **Otherwise the viewer doesn't exist** (404), so production is safe even if you forget it.
+ *
+ * Whichever rule opens the viewer, an actor that carries a `tenantId` only ever sees its own
+ * tenant's records and can't clear files (the handler enforces it, see `handler.ts`).
  *
  * Secrets are compared in constant time, through SHA-256 digests so their length isn't leaked.
  *
@@ -28,24 +39,66 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { BlockList, isIP } from 'node:net'
-import type { Env } from '../config.ts'
+import type { Actor, Permission, PermissionProvider } from '@strutvane/framework/contracts'
+import type { Env } from '@strutvane/framework/log'
 
 /** Minimum viewer token length. Shorter tokens are rejected (too easy to guess). */
 export const MIN_TOKEN_LENGTH = 16
 
 /** Session cookie name. */
-export const SESSION_COOKIE = 'sv_logs_session'
+export const SESSION_COOKIE = 'sv_log_viewer_session'
 
 /** How long a viewer session cookie stays valid. */
 export const SESSION_TTL_MS: number = 8 * 60 * 60 * 1000
 
-/** Your own access rule. Return `true` to allow the request. */
-export type AuthorizeFn = (request: Request) => boolean | Promise<boolean>
+/**
+ * The permission {@link platformGate} asks the app's PermissionProvider for. Grant it only to
+ * platform roles: the log files hold every tenant's records.
+ */
+export const LOG_VIEWER_PERMISSION: Permission = 'system.logs'
+
+/** The part of the framework's `PermissionProvider` the viewer uses. */
+export type ViewerPermissions = Pick<PermissionProvider, 'can'>
+
+/**
+ * What the app knows about the caller when the viewer asks for access.
+ *
+ * @example
+ * const context: ViewerAuthContext = { actor: null, ip: '127.0.0.1' }
+ */
+export interface ViewerAuthContext {
+  /**
+   * The signed-in actor, when the app's identity provider resolved one on `http.onRequest`
+   * (`@strutvane/auth`); `null` when nobody is signed in or no identity provider runs.
+   */
+  readonly actor: Actor | null
+  /** The socket peer address, when the server knows it (never a forwarded header). */
+  readonly ip?: string
+  /**
+   * The app's PermissionProvider, when one is bound (the provider passes the framework's
+   * `PermissionProviderToken`), so a gate can ask `can(actor, 'system.logs')`.
+   */
+  readonly permissions?: ViewerPermissions
+}
+
+/**
+ * Your own access rule: the gate the app grants. Return `true` (exactly) to allow the request.
+ * Start from {@link platformGate}. A rule that checks only a role name (`roles.includes('admin')`)
+ * also admits a tenant's own admin, because tenant roles and platform roles can share a name.
+ *
+ * @example
+ * const operators: AuthorizeFn = (_request, { actor }) =>
+ *   actor !== null && actor.tenantId === undefined && actor.roles.includes('operator')
+ */
+export type AuthorizeFn = (
+  request: Request,
+  context: ViewerAuthContext,
+) => boolean | Promise<boolean>
 
 /** The outcome of an access check. */
 export type AccessDecision =
   | { readonly kind: 'allow'; readonly mode: 'authorize' | 'local' | 'token' }
-  /** A valid `?token=` on the page: set this cookie and redirect. */
+  /** A valid token posted to `<basePath>/login`: set this cookie and redirect. */
   | { readonly kind: 'login'; readonly cookie: string }
   /** Token mode, but no valid credentials: 401. */
   | { readonly kind: 'unauthenticated' }
@@ -149,6 +202,55 @@ export function isLoopbackAddress(ip: string | null | undefined): boolean {
   return LOOPBACK_PEERS.check(ip, family === 4 ? 'ipv4' : 'ipv6')
 }
 
+/**
+ * The tenant an actor acts in, or `undefined` for a platform (global) actor. A `tenantId` that is
+ * present counts even when it is an empty string: an actor that might belong to a tenant is treated
+ * as one (fail closed).
+ */
+export function actorTenant(actor: Actor | null | undefined): string | undefined {
+  if (actor === null || actor === undefined) return undefined
+  const tenantId: unknown = actor.tenantId
+  return tenantId === undefined || tenantId === null ? undefined : String(tenantId)
+}
+
+/** Is `actor` a signed-in platform actor (no tenant)? Anonymous and tenant actors are not. */
+export function isPlatformActor(actor: Actor | null | undefined): actor is Actor {
+  return actor !== null && actor !== undefined && actorTenant(actor) === undefined
+}
+
+/** Options for {@link platformGate}. */
+export interface PlatformGateOptions {
+  /**
+   * Platform roles that may open the viewer when **no** PermissionProvider is bound. Default:
+   * `['admin']`. Ignored when a PermissionProvider is bound: then only `system.logs` counts.
+   */
+  readonly roles?: readonly string[]
+}
+
+/**
+ * The recommended gate: platform operators only.
+ *
+ * - Anonymous callers and **every actor with a `tenantId`** (a customer's own `admin` included)
+ *   are refused.
+ * - With a PermissionProvider (`@strutvane/auth`), a platform actor needs `system.logs`
+ *   ({@link LOG_VIEWER_PERMISSION}). A provider that throws refuses (fail closed).
+ * - Without one, a platform actor needs one of `roles` (default `admin`).
+ *
+ * @example
+ * app.container.value(LogViewerGateToken, { authorize: platformGate() })
+ */
+export function platformGate(options: PlatformGateOptions = {}): AuthorizeFn {
+  const roles: ReadonlySet<string> = new Set(options.roles ?? ['admin'])
+  return async (_request, { actor, permissions }) => {
+    if (!isPlatformActor(actor)) return false
+    if (permissions !== undefined) {
+      const decision = await permissions.can(actor, LOG_VIEWER_PERMISSION, { type: 'system' })
+      return decision.allowed === true
+    }
+    return actor.roles.some((role) => roles.has(role))
+  }
+}
+
 /** Validate the configured token. A token that's too short is a configuration error. */
 export function validateToken(token: string | undefined, source: string): string | undefined {
   if (token === undefined || token === '') return undefined
@@ -159,7 +261,7 @@ export function validateToken(token: string | undefined, source: string): string
 }
 
 /** Read the viewer token from the environment. A short token is ignored, so the viewer stays closed. */
-export function tokenFromEnv(env: Env, name = 'LOGS_VIEWER_TOKEN'): string | undefined {
+export function tokenFromEnv(env: Env, name = 'LOG_VIEWER_TOKEN'): string | undefined {
   try {
     return validateToken(env[name]?.trim(), name)
   } catch {
@@ -168,7 +270,7 @@ export function tokenFromEnv(env: Env, name = 'LOGS_VIEWER_TOKEN'): string | und
 }
 
 function sign(token: string, expires: number): string {
-  return createHmac('sha256', token).update(`strutvane-logs-viewer:${expires}`).digest('base64url')
+  return createHmac('sha256', token).update(`strutvane-log-viewer:${expires}`).digest('base64url')
 }
 
 /** Create a session cookie value for `token`, valid until `expires` (epoch ms). */
@@ -211,22 +313,36 @@ export function sessionCookie(policy: AccessPolicy, token: string, secure: boole
   ].join('; ')
 }
 
+/** Who is asking, as {@link decideAccess} hands it to `authorize`. */
+export interface AccessSubject {
+  readonly actor: Actor | null
+  readonly permissions?: ViewerPermissions
+}
+
 /**
  * Decide whether `request` may use the viewer.
  *
- * @param isPage `true` for the HTML page (the only place `?token=` login is accepted)
+ * @param loginToken a token posted to `<basePath>/login`, the only way to start a cookie session;
+ *   `undefined` for every other request. The URL is never read for a token.
+ * @param subject the signed-in actor and the app's PermissionProvider, for `authorize`
  */
 export async function decideAccess(
   policy: AccessPolicy,
   request: Request,
   ip: string | undefined,
-  isPage: boolean,
+  loginToken: string | undefined,
+  subject: AccessSubject = { actor: null },
 ): Promise<AccessDecision> {
   if (policy.allowList && !ipAllowed(policy.allowList, ip)) return { kind: 'hidden' }
 
   if (policy.authorize) {
     try {
-      return (await policy.authorize(request)) === true
+      const context: ViewerAuthContext = {
+        actor: subject.actor,
+        ...(ip === undefined ? {} : { ip }),
+        ...(subject.permissions === undefined ? {} : { permissions: subject.permissions }),
+      }
+      return (await policy.authorize(request, context)) === true
         ? { kind: 'allow', mode: 'authorize' }
         : { kind: 'hidden' }
     } catch {
@@ -243,7 +359,7 @@ export async function decideAccess(
     const presents =
       request.headers.get('authorization')?.toLowerCase().startsWith('bearer ') === true ||
       readCookie(request.headers.get('cookie'), SESSION_COOKIE) !== undefined ||
-      (isPage && new URL(request.url).searchParams.has('token'))
+      loginToken !== undefined
     if (!policy.token || !presents) return { kind: 'hidden' }
   }
 
@@ -257,17 +373,16 @@ export async function decideAccess(
       : { kind: 'unauthenticated' }
   }
 
+  if (loginToken !== undefined) {
+    return safeEqual(loginToken, token)
+      ? {
+          kind: 'login',
+          cookie: sessionCookie(policy, token, new URL(request.url).protocol === 'https:'),
+        }
+      : { kind: 'unauthenticated' }
+  }
+
   const cookie = readCookie(request.headers.get('cookie'), SESSION_COOKIE)
   if (cookie && verifySession(token, cookie, policy.now())) return { kind: 'allow', mode: 'token' }
-
-  if (isPage && request.method === 'GET') {
-    const given = new URL(request.url).searchParams.get('token')
-    if (given !== null && safeEqual(given, token)) {
-      return {
-        kind: 'login',
-        cookie: sessionCookie(policy, token, new URL(request.url).protocol === 'https:'),
-      }
-    }
-  }
   return { kind: 'unauthenticated' }
 }

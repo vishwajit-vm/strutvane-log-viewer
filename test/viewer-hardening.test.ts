@@ -21,7 +21,7 @@ import { decodeCursor, readLinesBackward, readPage } from '../src/viewer/store.t
 import { createTailStream } from '../src/viewer/tail.ts'
 import { sleep, tempDir } from './helpers.ts'
 
-const TOKEN = 'correct-horse-battery-staple'
+const TOKEN = 'correct-horse-battery-staple' // trufflehog:ignore
 const NOW = Date.parse('2026-11-14T12:00:00.000Z')
 const BASE = 'http://localhost:3000/_strutvane/logs'
 const cleanups: Array<() => void> = []
@@ -42,10 +42,13 @@ function dir(): string {
 function fixture(): string {
   const d = dir()
   writeFileSync(
-    join(d, '2026-11-13.ndjson'),
+    join(d, 'strutvane-2026-11-13.log'),
     line({ time: '2026-11-13T09:00:00.000Z', tenantId: 'acme' }),
   )
-  writeFileSync(join(d, '2026-11-14.ndjson'), line({ tenantId: 'acme' }) + line({ tenantId: 'x' }))
+  writeFileSync(
+    join(d, 'strutvane-2026-11-14.log'),
+    line({ tenantId: 'acme' }) + line({ tenantId: 'x' }),
+  )
   return d
 }
 
@@ -100,7 +103,7 @@ describe('local mode only answers loopback hosts', () => {
   })
 
   test('token mode does not depend on the host', async () => {
-    const v = createViewerHandler({ dir: fixture(), env: { LOGS_VIEWER_TOKEN: TOKEN } })
+    const v = createViewerHandler({ dir: fixture(), env: { LOG_VIEWER_TOKEN: TOKEN } })
     const res = await v.fetch(
       new Request('https://logs.example.test/_strutvane/logs/api/files', {
         headers: { authorization: `Bearer ${TOKEN}` },
@@ -118,7 +121,7 @@ describe('local mode only answers loopback hosts', () => {
       },
       new Request('http://evil.test/_strutvane/logs'),
       undefined,
-      true,
+      undefined,
     )
     expect(decision.kind).toBe('hidden')
   })
@@ -231,7 +234,6 @@ describe('tail slots are released on every disconnect path', () => {
       query: {},
       heartbeatMs: 10,
       stallBeats: 2,
-      now: () => NOW,
       onClose: () => closed++,
     })
     await vi.waitFor(() => expect(closed).toBe(1), { timeout: 5_000, interval: 10 })
@@ -246,7 +248,6 @@ describe('tail slots are released on every disconnect path', () => {
       query: {},
       heartbeatMs: 10,
       stallBeats: 1,
-      now: () => NOW,
       onClose: () => closed++,
     })
     const reader = stream.getReader()
@@ -269,7 +270,6 @@ describe('tail slots are released on every disconnect path', () => {
       dir: dir(),
       query: {},
       maxQueuedBytes: 4,
-      now: () => NOW,
       onClose: () => closed++,
     })
     await vi.waitFor(() => expect(closed).toBe(1), { timeout: 5_000, interval: 10 })
@@ -285,7 +285,6 @@ describe('tail slots are released on every disconnect path', () => {
       dir: dir(),
       query: {},
       maxDurationMs: 30,
-      now: () => NOW,
       onClose: () => closed++,
     })
     const reader = stream.getReader()
@@ -313,7 +312,10 @@ describe('scoped viewers and the file list', () => {
       scoped?: boolean
     }
     expect(res.scoped).toBeUndefined()
-    expect(res.files.map((f) => f.name)).toEqual(['2026-11-14.ndjson', '2026-11-13.ndjson'])
+    expect(res.files.map((f) => f.name)).toEqual([
+      'strutvane-2026-11-14.log',
+      'strutvane-2026-11-13.log',
+    ])
     expect(res.files.every((f) => f.size > 0)).toBe(true)
   })
 })
@@ -326,7 +328,7 @@ describe('files are read backwards in bounded chunks', () => {
   }
 
   test('every complete line, newest first, with byte offsets, whatever the chunk size', async () => {
-    const file = join(dir(), '2026-11-14.ndjson')
+    const file = join(dir(), 'strutvane-2026-11-14.log')
     const lines = ['{"n":1}', '{"msg":"ünïcödé ✓"}', '', '{"n":3}']
     const content = `${lines.join('\n')}\n`
     writeFileSync(file, `${content}{"partial`)
@@ -354,7 +356,7 @@ describe('files are read backwards in bounded chunks', () => {
   })
 
   test('a line too long to be a record is skipped without being buffered', async () => {
-    const file = join(dir(), '2026-11-14.ndjson')
+    const file = join(dir(), 'strutvane-2026-11-14.log')
     writeFileSync(file, `{"n":1}\n${'x'.repeat(1_100_000)}\n{"n":2}\n`)
     expect((await collect(file)).map((l) => l.text)).toEqual(['{"n":2}', '{"n":1}'])
     writeFileSync(file, `${'y'.repeat(1_100_000)}\n{"n":2}\n`)
@@ -365,7 +367,7 @@ describe('files are read backwards in bounded chunks', () => {
     const d = dir()
     const total = 3_000
     writeFileSync(
-      join(d, '2026-11-14.ndjson'),
+      join(d, 'strutvane-2026-11-14.log'),
       Array.from({ length: total }, (_, n) => line({ msg: `m${n}`, pad: 'p'.repeat(40) })).join(''),
     )
     const seen = new Set<unknown>()
@@ -395,14 +397,16 @@ describe('local mode falls back to the token for non-loopback requests', () => {
   test('a dev server reached through Docker/WSL/VM opens with the token, and only with it', async () => {
     // Peer 172.18.0.1: the Docker bridge gateway, not loopback.
     const peer = '172.18.0.1'
-    expect((await decideAccess(policy(TOKEN), dockerRequest(), peer, false)).kind).toBe('hidden')
+    expect((await decideAccess(policy(TOKEN), dockerRequest(), peer, undefined)).kind).toBe(
+      'hidden',
+    )
     expect(
       (
         await decideAccess(
           policy(TOKEN),
           dockerRequest({ authorization: `Bearer ${TOKEN}` }),
           peer,
-          false,
+          undefined,
         )
       ).kind,
     ).toBe('allow')
@@ -410,9 +414,9 @@ describe('local mode falls back to the token for non-loopback requests', () => {
       (
         await decideAccess(
           policy(TOKEN),
-          dockerRequest({ authorization: 'Bearer wrong-token-value' }),
+          dockerRequest({ authorization: 'Bearer wrong-token-value' }), // trufflehog:ignore
           peer,
-          false,
+          undefined,
         )
       ).kind,
     ).toBe('unauthenticated')
@@ -423,7 +427,7 @@ describe('local mode falls back to the token for non-loopback requests', () => {
           policy(undefined),
           dockerRequest({ authorization: `Bearer ${TOKEN}` }),
           peer,
-          false,
+          undefined,
         )
       ).kind,
     ).toBe('hidden')
@@ -431,6 +435,8 @@ describe('local mode falls back to the token for non-loopback requests', () => {
     const rebinding = new Request('http://evil.test/_strutvane/logs', {
       headers: { host: 'evil.test' },
     })
-    expect((await decideAccess(policy(TOKEN), rebinding, '127.0.0.1', true)).kind).toBe('hidden')
+    expect((await decideAccess(policy(TOKEN), rebinding, '127.0.0.1', undefined)).kind).toBe(
+      'hidden',
+    )
   })
 })
