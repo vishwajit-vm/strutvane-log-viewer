@@ -109,7 +109,7 @@ describe('@strutvane/log-viewer/provider', () => {
   test('local: the page opens on loopback; production: a 404; other paths pass through', async () => {
     const local = await boot({ appEnv: 'local' })
     expect((await local.request(LOCAL))?.status).toBe(200)
-    expect(await local.request('http://localhost:3000/api/v1/posts')).toBeUndefined()
+    expect(await local.request('http://localhost:3000/api/posts')).toBeUndefined()
     await local.app.shutdown()
     const prod = await boot({ appEnv: 'production' })
     expect((await prod.request(PROD))?.status).toBe(404)

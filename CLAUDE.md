@@ -53,7 +53,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 
 ## Boundaries (non-negotiable)
 
-- Depends only on `@strutvane/framework` (peer `^0.2.0-next.6` + dev `0.2.0-next.6`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
+- Depends only on `@strutvane/framework` (peer `^0.3.0` + dev `0.3.1`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
 - Connections used (integration map): container tokens (`LogManagerToken`, `HooksToken`, `LogViewerGateToken`, `PermissionProviderToken`, `LoggerToken`), hooks (`http.onRequest`), installer, HTTP.
 - Public API changes need a changeset, docs and tests.
 

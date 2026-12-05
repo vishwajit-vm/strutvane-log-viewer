@@ -7,7 +7,7 @@
  * these helpers, so all of them produce the same compact record:
  *
  * ```
- * msg: "GET /api/v1/invoices 200"
+ * msg: "GET /api/invoices 200"
  * fields: { method, route, status, durationMs, size? }   (+ requestId from the context)
  * ```
  *

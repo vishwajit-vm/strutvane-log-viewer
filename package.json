@@ -85,7 +85,7 @@
     "release": "changeset publish"
   },
   "peerDependencies": {
-    "@strutvane/framework": "^0.2.0-next.6",
+    "@strutvane/framework": "^0.3.0",
     "express": "^5.0.0",
     "hono": "^4.6.0",
     "react": "^19.2.0",
@@ -108,7 +108,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.7",
     "@changesets/cli": "3.0.3",
-    "@strutvane/framework": "0.2.0-next.6",
+    "@strutvane/framework": "0.3.1",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.10",
@@ -144,7 +144,7 @@
       "observability",
       "debugging"
     ],
-    "compat": "^0.2.0-next.6",
+    "compat": "^0.3.0",
     "installer": "./dist/installer.mjs",
     "docs": "https://github.com/vishwajit-vm/strutvane-log-viewer#readme"
   },

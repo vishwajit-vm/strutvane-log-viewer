@@ -1,5 +1,19 @@
 # NEXT: log-viewer v2 (`v2/log-viewer`)
 
+## 2026-12-06: framework 0.3 (plan item 0.4-6, decision #141)
+
+- `@strutvane/framework` dev `0.3.1` (npm `latest`), peer and `strutvane.compat` `^0.3.0` (README,
+  CLAUDE.md too). Framework 0.3.1 publishes `./log` (checked in its `exports`), and every symbol the
+  viewer imports from it typechecks. No source change was needed. The lockfile's own version (still
+  `0.1.0-next.0`) is now `0.1.0`. Version stays `0.1.0`.
+- One test pinned the compat range to `^0.2.`: `test/installer.test.ts` now checks that `compat` is a
+  `^0.N.M` range equal to the framework peer range. Example URLs use the apps' `/api` prefix
+  (`src/http/core.ts` TSDoc, a pass-through case in `test/provider.test.ts`).
+- `npm ci` then `npm run ci` 3x in a row, all exit 0: 11 files, 289 tests, coverage 95.67 /
+  93.62-93.7 / 92.88 / 97.27.
+- **`RELEASE_ENABLED` is already `true` on this repo:** merging the PR runs the release workflow, so set
+  up the npm trusted publisher for `@strutvane/log-viewer` first. Not merged.
+
 ## 2026-12-02: release preparation for `0.1.0` (plain 0.x)
 
 - Merged `origin/chore/copyright-holder` (decision #136: copyright holder, TRADEMARKS.md).

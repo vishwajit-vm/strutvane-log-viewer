@@ -39,7 +39,7 @@ Formerly `@strutvane/logs` (last published as `@strutvane/logs@0.1.0-next.0`, be
 
 ### Patch Changes
 
-- First plain 0.x release under the new name (no `-next` tag). `@strutvane/framework` is now a peer and dev dependency at `^0.2.0-next.6`, the version npm serves as `latest` and the first one with the `./log` subpath, so a plain `npm ci` builds and tests it.
+- First plain 0.x release under the new name (no `-next` tag). `@strutvane/framework` is now a peer at `^0.3.0` (also `strutvane.compat`) and a dev dependency at `0.3.1`, the version npm serves as `latest`; it publishes the `./log` subpath the viewer builds on, so a plain `npm ci` builds and tests it.
 
 ## 0.1.0-next.0
 
