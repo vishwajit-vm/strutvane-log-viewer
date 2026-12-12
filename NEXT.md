@@ -1,5 +1,31 @@
 # NEXT: log-viewer v2 (`v2/log-viewer`)
 
+## 2026-12-12: framework 0.4 support for the 0.1.0 release (`release/0.1.0`, PR #4)
+
+- First fast-forwarded this worktree to the remote `release/0.1.0` (d21a0c9, the 2026-12-06
+  framework 0.3.1 work below), which it was missing.
+- `@strutvane/framework`: peer and `strutvane.compat` `^0.4.0` (framework 0.4's CLI refuses add-ons
+  whose `compat` doesn't accept 0.4: `incompatible_package`, exit 7), dev dependency exactly `0.4.2`
+  (npm `latest`). Lockfile regenerated with `npm install`. README, CLAUDE.md and the 0.1.0 CHANGELOG
+  bullet say the same.
+- No code or test change was needed: `./log`, `/core`, `/contracts`, `/devkit`, `/provider` and the
+  root entry still export everything the viewer uses; `tsc` and the 289 tests pass unchanged (the
+  installer test already checks that `compat` equals the peer range).
+- Synced files refreshed from strutvane-tooling `origin/main` (5c2946e) with `sync.mjs --repo logs`
+  (the manifest target is still named `logs`): `.npmrc`, `.github/workflows/ci.yml` (the
+  `integration` job; no `test:integration` here, so it passes without running anything),
+  `.github/workflows/release.yml` and `.github/scripts/publish-if-new.mjs` (decision #131: `-next`
+  versions go to `latest`, and `latest` never moves backwards, pre-releases included). 0.1.0 is
+  a plain version, so its dist-tag is `latest` either way.
+- Version: **0.1.0** in package.json with its CHANGELOG entry; no pending changeset.
+  **`RELEASE_ENABLED` is `true` here**: merging PR #4 runs the release workflow and stages 0.1.0.
+- **Gate 2026-12-12** (Windows, Node 24, npm 11.19): `npm ci` then `npm run ci`, 3 runs in a row,
+  all exit 0: 11 files, 289 passed each; coverage (stmts/branches/funcs/lines) 95.67/93.62/92.88/97.27,
+  95.67/93.62/92.88/97.27, 95.67/93.7/92.88/97.27. `check-code-rules`, `check-deps`, `check-package`
+  OK. publint/attw left to CI.
+- Left: the npm trusted publisher for `@strutvane/log-viewer` (the lead), then the lead merges PR #4.
+  The tooling manifest target and the local folder are still called `logs`.
+
 ## 2026-12-06: framework 0.3 (plan item 0.4-6, decision #141)
 
 - `@strutvane/framework` dev `0.3.1` (npm `latest`), peer and `strutvane.compat` `^0.3.0` (README,
