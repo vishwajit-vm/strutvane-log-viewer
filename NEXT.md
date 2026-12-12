@@ -17,6 +17,10 @@
   `.github/workflows/release.yml` and `.github/scripts/publish-if-new.mjs` (decision #131: `-next`
   versions go to `latest`, and `latest` never moves backwards, pre-releases included). 0.1.0 is
   a plain version, so its dist-tag is `latest` either way.
+- Then `release.yml` and `publish-if-new.mjs` re-synced from tooling `main` b6aff20 (tooling#10:
+  never stage a 0.0.0 placeholder or a main with pending changesets; cd18b16). The new script's
+  own functions give this repo: version 0.1.0, no pending changesets, tag `latest`, so the release
+  run still stages 0.1.0. No Docker-backed tests in this repo.
 - Version: **0.1.0** in package.json with its CHANGELOG entry; no pending changeset.
   **`RELEASE_ENABLED` is `true` here**: merging PR #4 runs the release workflow and stages 0.1.0.
 - **Gate 2026-12-12** (Windows, Node 24, npm 11.19): `npm ci` then `npm run ci`, 3 runs in a row,
