@@ -82,7 +82,7 @@ export class AppServiceProvider extends ServiceProvider {
 
 **Tenant actors are always held to their tenant.** Whatever your gate allows (and in local development or with the token too), an actor with a `tenantId` sees only records whose `tenantId` is its own, in search, downloads and the live tail; it sees which days exist but not file names or sizes; and it can't clear logs. `scopeRecords(request, { actor, ip, permissions })` applies on top of that and can only narrow it. Never build a scope from a request header: the client controls it.
 
-Only a literal `true` opens the viewer; a gate or a permission provider that throws is a 404 (fail closed). Every download and clear is audited (`onAudit`, or the framework logger when you set none) with the actor, its tenant, how access was granted and whether the request was scoped.
+Only a literal `true` opens the viewer. A gate, a permission provider or a `scopeRecords` hook that throws refuses the request too (fail closed), but as a 500 `internal_error` problem that is written to the framework logger (`onError`, or the logger when you set none), never as a silent 404: a broken gate must not look like a missing viewer. Every download and clear is audited (`onAudit`, or the framework logger when you set none) with the actor, its tenant, how access was granted and whether the request was scoped.
 
 ### Settings: `config/log-viewer.ts`
 
@@ -96,6 +96,8 @@ export default defineConfig((env) => ({
   ipAllowList: [] as string[], // e.g. ['10.0.0.0/8']; checked against the socket peer, never a forwarded header
 }))
 ```
+
+**`ipAllowList: []` means no IP restriction**, the same as leaving the line out, not "nobody". It never opens the viewer by itself: the gate, local mode on loopback and `LOG_VIEWER_TOKEN` still decide, and every other request gets a 404. So a fresh install opens on `localhost` in local development and stays closed in production until you bind a gate or set a token. A non-empty list narrows every mode, local included. To turn the viewer off, use `LOG_VIEWER_ENABLED=false`. (Version 0.1.0 treated the empty list as "deny everyone", which hid the viewer everywhere.)
 
 Functions (the gate) live in code, not in this file, because `node strut config:cache` stores config as JSON. A wrong setting (a short token, an odd path, a bad IP range) stops the boot with a message naming it: a typo must never open the viewer by accident.
 

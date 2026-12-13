@@ -68,7 +68,10 @@ export default defineConfig((env) => ({
   path: '/_strutvane/logs',
   /** A secret of at least 16 characters that opens it from anywhere; empty keeps token access off. */
   token: env.optional('LOG_VIEWER_TOKEN'),
-  /** Only these client IPs or CIDR ranges may reach it, e.g. ['10.0.0.0/8']. Empty: no restriction. */
+  /**
+   * Only these client IPs or CIDR ranges may reach it, e.g. ['10.0.0.0/8'] (the socket peer, never
+   * a forwarded header). Empty: no IP restriction; the rules above still decide who gets in.
+   */
   ipAllowList: [] as string[],
 }))
 `

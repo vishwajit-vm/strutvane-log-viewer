@@ -110,7 +110,16 @@ export interface ViewerOptions {
   readonly authorize?: AuthorizeFn
   /** Viewer token (≥ 16 characters). Default: `LOG_VIEWER_TOKEN`. */
   readonly token?: string
-  /** Client IPs or CIDR ranges allowed to reach the viewer (all modes). Default: no IP restriction. */
+  /**
+   * Client IPs or CIDR ranges allowed to reach the viewer (all modes), checked against the socket
+   * peer, never a forwarded header. Default: no IP restriction.
+   *
+   * An **empty list means no IP restriction** (the same as leaving it out), not "nobody": the
+   * installer writes `ipAllowList: []` as a placeholder, and the viewer must still open in local
+   * mode. It never widens access on its own: the access rules below (your `authorize` gate, local
+   * mode on loopback, `LOG_VIEWER_TOKEN`) still decide, and everything else gets a 404. To turn
+   * the viewer off, set `enabled: false` (`LOG_VIEWER_ENABLED=false`).
+   */
   readonly ipAllowList?: readonly string[]
   /**
    * Narrow which records a request may see, from the signed-in actor (never from a client header:
@@ -133,6 +142,17 @@ export interface ViewerOptions {
    * provider writes these to the framework logger when the app sets no hook of its own.
    */
   readonly onAudit?: (event: ViewerAuditEvent) => void
+  /**
+   * Called when something inside the viewer fails: the app's `authorize` gate or `scopeRecords`
+   * hook throws, the `onAudit` hook throws, or a request fails unexpectedly. The request is still
+   * refused (fail closed), but with a 500 `internal_error` problem, never a silent 404, so a bug
+   * can't make the viewer look absent. The provider writes these to the framework logger.
+   * Errors thrown by this hook are ignored.
+   *
+   * @example
+   * createViewerHandler({ onError: (error, where) => logger.error('log viewer failed', { where, error }) })
+   */
+  readonly onError?: (error: unknown, where: ViewerFailurePoint) => void
   /**
    * Maximum concurrent live tails. Default: 5. A slot is released on every way a tail can end
    * (abort, cancel, a consumer that stops reading, the one-hour lifetime), see `createTailStream`.
@@ -187,6 +207,9 @@ const MAX_LIMIT = 500
  * framework codes where one fits; `invalid_query`, `invalid_body`, `method_not_allowed` and
  * `unsupported_media_type` are the viewer's own.
  */
+/** Where an internal failure happened, as {@link ViewerOptions.onError} receives it. */
+export type ViewerFailurePoint = 'authorize' | 'scope' | 'audit' | 'request'
+
 export type ViewerProblemCode =
   | 'invalid_query'
   | 'invalid_body'
@@ -394,7 +417,11 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
         ? tokenFromEnv(env)
         : validateToken(options.token, 'viewer token'),
     local: (readEnv(env, 'APP_ENV') ?? '').trim().toLowerCase() === 'local',
-    allowList: options.ipAllowList ? buildAllowList(options.ipAllowList) : undefined,
+    // An empty list is "no IP restriction" (see `ipAllowList`), never "deny everyone".
+    allowList:
+      options.ipAllowList !== undefined && options.ipAllowList.length > 0
+        ? buildAllowList(options.ipAllowList)
+        : undefined,
     cookiePath: basePath,
     now,
   }
@@ -407,11 +434,27 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
   const matchesPath = (path: string): boolean =>
     path === basePath || path.startsWith(`${basePath}/`)
 
+  /** Report an internal failure. A throwing reporter must not break the viewer either. */
+  const report = (error: unknown, where: ViewerFailurePoint): void => {
+    try {
+      options.onError?.(error, where)
+    } catch {
+      // Nothing left to tell: the reporter itself failed.
+    }
+  }
+
+  /** A refused request whose cause is a bug, not a "no": 500 with a stable code, and reported. */
+  const failed = (error: unknown, where: ViewerFailurePoint): Response => {
+    report(error, where)
+    return fail(500, 'internal_error', 'Internal Server Error')
+  }
+
   const audit = (event: ViewerAuditEvent): void => {
     try {
       options.onAudit?.(event)
-    } catch {
-      // An audit hook must not break the viewer.
+    } catch (error) {
+      // An audit hook must not break the viewer, but its failure is reported.
+      report(error, 'audit')
     }
   }
 
@@ -452,6 +495,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
       const decision = await decideAccess(policy, request, info.ip, undefined, subject)
       if (decision.kind === 'allow') return respond(303, null, { location: basePath })
       if (decision.kind === 'unauthenticated') return loginPage(200, false)
+      if (decision.kind === 'failed') return failed(decision.error, 'authorize')
       // Hidden: still offer the form where only a token can open the viewer (a dev server reached
       // through Docker, WSL or a VM), never where the app's gate or the IP list keeps it closed.
       const offer =
@@ -488,6 +532,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
       return respond(303, null, { location: basePath, 'set-cookie': decision.cookie })
     if (decision.kind === 'allow') return respond(303, null, { location: basePath })
     if (decision.kind === 'hidden') return notFound()
+    if (decision.kind === 'failed') return failed(decision.error, 'authorize')
     return loginPage(401, true)
   }
 
@@ -710,6 +755,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
       ...(info.permissions === undefined ? {} : { permissions: info.permissions }),
     })
     if (decision.kind === 'hidden') return notFound()
+    if (decision.kind === 'failed') return failed(decision.error, 'authorize')
     if (decision.kind === 'unauthenticated' && isPage && request.method === 'GET')
       return loginPage(401, false)
     if (decision.kind !== 'allow') {
@@ -719,7 +765,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     }
 
     // Tenant isolation first (from the signed-in actor, never from the client), then the app's
-    // own narrowing. A scope hook that throws hides the viewer (fail closed).
+    // own narrowing. A scope hook that throws refuses the request (fail closed) with a reported 500.
     let scope: RecordFilter | undefined
     try {
       const context: ViewerAuthContext = {
@@ -728,8 +774,8 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
         ...(info.permissions === undefined ? {} : { permissions: info.permissions }),
       }
       scope = combineScopes(actorTenant(actor), await options.scopeRecords?.(request, context))
-    } catch {
-      return notFound()
+    } catch (error) {
+      return failed(error, 'scope')
     }
     const caller: Caller = { ip: info.ip, actor, mode: decision.mode, scoped: scope !== undefined }
 
@@ -786,8 +832,8 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     async fetch(request, info = {}) {
       try {
         return await handle(request, info)
-      } catch {
-        return fail(500, 'internal_error', 'Internal Server Error')
+      } catch (error) {
+        return failed(error, 'request')
       }
     },
   }

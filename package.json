@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/log-viewer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A log viewer for Strutvane apps: browse, search, filter, tail and export the framework's log files (line and json, every process merged by time) from a locked-down page or a React screen.",
   "keywords": [
     "strutvane",
@@ -108,7 +108,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.7",
     "@changesets/cli": "3.0.3",
-    "@strutvane/framework": "0.5.0",
+    "@strutvane/framework": "0.5.2",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.10",

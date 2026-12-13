@@ -4,16 +4,21 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Actor, HttpRequestHookPayload } from '@strutvane/framework/contracts'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { Env as ConfigEnv } from '@strutvane/framework'
+import type { Actor, HttpRequestHookPayload, Logger } from '@strutvane/framework/contracts'
 import { createApp, defineProvider, HooksToken, type Provider } from '@strutvane/framework/core'
 import { createLogManager, LogManagerToken } from '@strutvane/framework/log'
 import { afterEach, describe, expect, test } from 'vitest'
+import { CONFIG_TEMPLATE } from '../src/installer.ts'
 import provider, {
   createLogViewerProvider,
+  errorsToLogger,
   fileChannels,
   HOOK_NAME,
   LogViewerGateToken,
   type LogViewerProviderOptions,
+  platformGate,
   readConfig,
   type ViewerAccessOptions,
 } from '../src/provider.ts'
@@ -148,8 +153,43 @@ describe('@strutvane/log-viewer/provider', () => {
       },
       actor: ADMIN,
     })
-    expect((await broken.request(`${PROD}/api/files`))?.status).toBe(404)
+    // Refused (fail closed), but as a reported 500, never a silent 404.
+    expect((await broken.request(`${PROD}/api/files`))?.status).toBe(500)
     await broken.app.shutdown()
+  })
+
+  test('internal failures reach the onError the app sets, else the framework logger', async () => {
+    const where: string[] = []
+    const custom = await boot({
+      appEnv: 'production',
+      gate: {
+        authorize: () => {
+          throw new Error('gate bug')
+        },
+      },
+      options: { viewer: { onError: (_error, point) => where.push(point) } },
+    })
+    expect((await custom.request(`${PROD}/api/files`))?.status).toBe(500)
+    expect(where).toEqual(['authorize'])
+    await custom.app.shutdown()
+
+    const lines: [string, unknown][] = []
+    const logger: Logger = {
+      trace: () => undefined,
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (msg, fields) => lines.push([msg, fields]),
+      fatal: () => undefined,
+      child: () => logger,
+      isLevelEnabled: () => true,
+      flush: async () => undefined,
+    }
+    errorsToLogger(logger)(new Error('boom'), 'scope')
+    errorsToLogger(logger)('not an error', 'request')
+    expect(lines[0]?.[0]).toContain('log viewer: internal failure')
+    expect(lines[0]?.[1]).toMatchObject({ where: 'scope' })
+    expect(lines[1]?.[1]).toEqual({ where: 'request', error: 'not an error' })
   })
 
   test('provider options override the bound gate', async () => {
@@ -172,6 +212,22 @@ describe('@strutvane/log-viewer/provider', () => {
     expect((await request(`${PROD}/api/files`, { clientAddress: '192.168.1.5' }))?.status).toBe(404)
     expect((await request(`${PROD}/api/files`))?.status).toBe(404)
     await app.shutdown()
+  })
+
+  test('an empty ipAllowList never replaces a real one set elsewhere (it would lift it)', async () => {
+    const fromConfig = await boot({
+      appEnv: 'production',
+      logViewer: { ipAllowList: ['10.0.0.0/8'] },
+      gate: { authorize: () => true, ipAllowList: [] },
+      options: { viewer: { ipAllowList: [] } },
+    })
+    expect(
+      (await fromConfig.request(`${PROD}/api/files`, { clientAddress: '10.1.2.3' }))?.status,
+    ).toBe(200)
+    expect(
+      (await fromConfig.request(`${PROD}/api/files`, { clientAddress: '192.168.1.5' }))?.status,
+    ).toBe(404)
+    await fromConfig.app.shutdown()
   })
 
   test('local mode checks the peer address and the Host header', async () => {
@@ -288,5 +344,81 @@ describe('readConfig and fileChannels', () => {
       bases: ['strutvane'],
       channels: {},
     })
+  })
+})
+
+/**
+ * N-04 / D-10: the config file the installer writes, evaluated for real (framework `Env`, real
+ * provider boot on the framework release in devDependencies), must give a viewer that opens for
+ * an authorised admin in local development and stays closed by default in production.
+ */
+describe('the installed config/log-viewer.ts, end to end', () => {
+  const repo = fileURLToPath(new URL('..', import.meta.url))
+
+  async function installedConfig(env: Record<string, string>): Promise<unknown> {
+    // Inside the repo, so the template's `import … from '@strutvane/framework'` resolves.
+    const dir = await mkdtemp(join(repo, '.tmp-installed-config-'))
+    dirs.push(dir)
+    const file = join(dir, 'log-viewer.ts')
+    await writeFile(file, CONFIG_TEMPLATE)
+    const mod = (await import(pathToFileURL(file).href)) as {
+      default: { build: (env: ConfigEnv) => unknown }
+    }
+    return mod.default.build(new ConfigEnv(env))
+  }
+
+  test('the template still writes the placeholder list this suite guards', () => {
+    expect(CONFIG_TEMPLATE).toContain('ipAllowList: [] as string[]')
+  })
+
+  test('local: opens on loopback out of the box; another machine gets a 404', async () => {
+    const logViewer = await installedConfig({ APP_ENV: 'local' })
+    expect(logViewer).toMatchObject({ enabled: true, ipAllowList: [] })
+    const { app, request } = await boot({ appEnv: 'local', logViewer })
+    expect((await request(LOCAL, { clientAddress: '127.0.0.1' }))?.status).toBe(200)
+    expect((await request(`${LOCAL}/api/files`, { clientAddress: '::1' }))?.status).toBe(200)
+    expect((await request(`${LOCAL}/api/records`, { clientAddress: '127.0.0.1' }))?.status).toBe(
+      200,
+    )
+    expect((await request(LOCAL, { clientAddress: '192.168.1.20' }))?.status).toBe(404)
+    await app.shutdown()
+  })
+
+  test('local in Docker: the token opens it from the host; nothing else does', async () => {
+    const token = 'b'.repeat(48) // trufflehog:ignore
+    const logViewer = await installedConfig({ APP_ENV: 'local', LOG_VIEWER_TOKEN: token })
+    const { app, request } = await boot({ appEnv: 'local', logViewer })
+    const url = 'http://localhost:3000/_strutvane/logs/api/files'
+    const bearer = { authorization: `Bearer ${token}` }
+    expect((await request(url, { clientAddress: '172.17.0.1', headers: bearer }))?.status).toBe(200)
+    expect((await request(url, { clientAddress: '172.17.0.1' }))?.status).toBe(404)
+    await app.shutdown()
+  })
+
+  test('production: closed by default; the platform admin the gate allows gets in', async () => {
+    const logViewer = await installedConfig({ APP_ENV: 'production' })
+    const closed = await boot({ appEnv: 'production', logViewer, actor: ADMIN })
+    expect((await closed.request(PROD, { clientAddress: '127.0.0.1' }))?.status).toBe(404)
+    expect(
+      (await closed.request(`${PROD}/api/records`, { clientAddress: '203.0.113.9' }))?.status,
+    ).toBe(404)
+    await closed.app.shutdown()
+
+    const gate = { authorize: platformGate() }
+    const admin = await boot({ appEnv: 'production', logViewer, gate, actor: ADMIN })
+    expect(
+      (await admin.request(`${PROD}/api/files`, { clientAddress: '203.0.113.9' }))?.status,
+    ).toBe(200)
+    expect(
+      (await admin.request(`${PROD}/api/records`, { clientAddress: '203.0.113.9' }))?.status,
+    ).toBe(200)
+    await admin.app.shutdown()
+    for (const actor of [MEMBER, null]) {
+      const other = await boot({ appEnv: 'production', logViewer, gate, actor })
+      expect(
+        (await other.request(`${PROD}/api/files`, { clientAddress: '203.0.113.9' }))?.status,
+      ).toBe(404)
+      await other.app.shutdown()
+    }
   })
 })

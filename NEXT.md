@@ -1,5 +1,21 @@
 # NEXT: log-viewer v2 (`v2/log-viewer`)
 
+## 2026-12-13: 0.1.1 acceptance fix (`fix/acceptance-1213`)
+
+- N-04 / D-10: the installer's `ipAllowList: []` hid the viewer everywhere (local, token, gate). Rule
+  now: an empty list is "no IP restriction" (handler and provider `pickAccess`; an empty list never
+  replaces a real one). Production stays closed: gate, local loopback or token still decide.
+- D-10's suspected `catch { notFound() }`: the root cause was the empty list (checked before every
+  other rule), not a framework-0.5 incompatibility. Still, internal failures (throwing gate,
+  permission provider, `scopeRecords`, `onAudit`, unexpected errors) are now reported through the
+  new `onError` option (provider: `errorsToLogger`, framework logger) and a throwing gate/scope
+  answers 500 `internal_error` instead of a silent 404. `AccessDecision` gains `failed`.
+- Tests: the installer's real `CONFIG_TEMPLATE` evaluated with the framework `Env` and booted on
+  framework 0.5.2 (dev dep bumped from 0.5.0): local loopback 200, Docker-style token 200, production
+  closed, platform admin through `platformGate()` 200, member/anonymous 404.
+- Gate `npm run ci` exit 0 (1x, agent-reported): 11 files, 297 tests, coverage 95.65/93.48/93/97.3.
+- Next: coordinator gate 3x, merge the PR, release 0.1.1.
+
 ## 2026-12-13: framework 0.4 or 0.5 (`release/0.1.0`, PR #4)
 
 - Framework 0.5.0 is on npm `latest`, so the package now accepts both lines: peer and

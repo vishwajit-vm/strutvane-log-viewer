@@ -364,7 +364,7 @@ describe('access control', () => {
     expect(validateToken('', 'x')).toBeUndefined()
   })
 
-  test('authorize(): replaces the defaults; false or a thrown error hides the viewer', async () => {
+  test('authorize(): replaces the defaults; false hides the viewer, a thrown error is a reported 500', async () => {
     const dir = fixture()
     const yes = createViewerHandler({
       dir,
@@ -377,14 +377,82 @@ describe('access control', () => {
     expect((await yes.fetch(new Request(BASE))).status).toBe(404)
     const local = createViewerHandler({ dir, env: { APP_ENV: 'local' }, authorize: () => false })
     expect((await local.fetch(new Request(BASE))).status).toBe(404) // authorize wins over local
+    const reported: [unknown, string][] = []
     const throws = createViewerHandler({
       dir,
       env: {},
       authorize: async () => {
         throw new Error('auth service down')
       },
+      onError: (error, where) => reported.push([error, where]),
     })
-    expect((await throws.fetch(new Request(BASE))).status).toBe(404) // fail closed
+    // Fail closed, but never as a silent 404: a broken gate must not look like a missing viewer.
+    const res = await throws.fetch(new Request(`${BASE}/api/files`))
+    expect(res.status).toBe(500)
+    expect(await res.json()).toMatchObject({ code: 'internal_error' })
+    expect(reported).toHaveLength(1)
+    expect(reported[0]?.[1]).toBe('authorize')
+    expect(String(reported[0]?.[0])).toContain('auth service down')
+    // The page and the login form refuse the same way.
+    expect((await throws.fetch(new Request(BASE))).status).toBe(500)
+    expect((await throws.fetch(new Request(`${BASE}/login`))).status).toBe(500)
+    expect(reported).toHaveLength(3)
+  })
+
+  test('an empty ipAllowList is no IP restriction, never "deny everyone" (N-04)', async () => {
+    const dir = fixture()
+    // Local mode: open on loopback, closed to another machine, exactly as without the list.
+    const local = viewer(dir, { ipAllowList: [] })
+    expect((await local.fetch(new Request(BASE), { ip: '127.0.0.1' })).status).toBe(200)
+    expect((await local.fetch(new Request(`${BASE}/api/files`), { ip: '::1' })).status).toBe(200)
+    expect((await local.fetch(new Request(BASE), { ip: '192.168.1.20' })).status).toBe(404)
+    // Production: the empty list opens nothing by itself (fail closed)...
+    const prod = createViewerHandler({ dir, env: { APP_ENV: 'production' }, ipAllowList: [] })
+    expect((await prod.fetch(new Request(BASE), { ip: '127.0.0.1' })).status).toBe(404)
+    expect((await prod.fetch(new Request(`${BASE}/api/files`), { ip: '10.0.0.1' })).status).toBe(
+      404,
+    )
+    // ...the token still works from anywhere (a dev server in Docker reached from the host)...
+    const token = createViewerHandler({
+      dir,
+      env: { APP_ENV: 'local' },
+      token: TOKEN,
+      ipAllowList: [],
+    })
+    const bearer = { headers: { authorization: `Bearer ${TOKEN}` } }
+    expect(
+      (await token.fetch(new Request(`${BASE}/api/files`, bearer), { ip: '172.17.0.1' })).status,
+    ).toBe(200)
+    expect((await token.fetch(new Request(`${BASE}/api/files`), { ip: '172.17.0.1' })).status).toBe(
+      404,
+    )
+    // ...and the app's gate still decides.
+    const gated = createViewerHandler({ dir, env: {}, ipAllowList: [], authorize: () => false })
+    expect((await gated.fetch(new Request(BASE), { ip: '127.0.0.1' })).status).toBe(404)
+  })
+
+  test('a throwing onAudit or onError never breaks the viewer; onAudit failures are reported', async () => {
+    const dir = fixture()
+    const reported: string[] = []
+    const v = viewer(dir, {
+      onAudit: () => {
+        throw new Error('audit sink down')
+      },
+      onError: (_error, where) => reported.push(where),
+    })
+    const res = await v.fetch(new Request(`${BASE}/api/download?day=2026-11-14&format=ndjson`))
+    expect(res.status).toBe(200)
+    await res.text()
+    expect(reported).toContain('audit')
+    const silent = viewer(dir, {
+      authorize: () => {
+        throw new Error('gate bug')
+      },
+      onError: () => {
+        throw new Error('reporter bug')
+      },
+    })
+    expect((await silent.fetch(new Request(BASE))).status).toBe(500)
   })
 
   test('IP allow-list applies in every mode; IPv4-mapped addresses and CIDR ranges work', async () => {
@@ -686,14 +754,19 @@ describe('reading records', () => {
     expect(dl).toContain('acme')
   })
 
-  test('a scope that throws hides the viewer; a filter that throws hides the record', async () => {
+  test('a scope that throws refuses with a reported 500; a filter that throws hides the record', async () => {
     const dir = fixture()
+    const where: string[] = []
     const v = viewer(dir, {
       scopeRecords: () => {
         throw new Error('no tenant')
       },
+      onError: (_error, point) => where.push(point),
     })
-    expect((await v.fetch(new Request(`${BASE}/api/records`))).status).toBe(404)
+    const res = await v.fetch(new Request(`${BASE}/api/records`))
+    expect(res.status).toBe(500)
+    expect(await res.json()).toMatchObject({ code: 'internal_error' })
+    expect(where).toEqual(['scope'])
     const page = await readPage({
       dir,
       query: {},

@@ -2,6 +2,14 @@
 
 Formerly `@strutvane/logs` (last published as `@strutvane/logs@0.1.0-next.0`, below): renamed for its first release, 0.1.0, when the logging pipeline moved into `@strutvane/framework` (ADR-0022).
 
+## 0.1.1
+
+### Patch Changes
+
+- Fix the viewer answering 404 everywhere after `node strut add log-viewer` (acceptance N-04 / D-10). The installer writes `ipAllowList: []`, and 0.1.0 read an empty list as "deny everyone", which hid the viewer in local mode, with the token and for the app's gate alike. An empty list now means "no IP restriction", the same as leaving it out: the gate, local mode on loopback and `LOG_VIEWER_TOKEN` still decide, so production stays closed by default. An empty list never replaces a real one set elsewhere.
+  
+  Internal failures are no longer silent 404s: a gate, permission provider or `scopeRecords` hook that throws still refuses the request (fail closed), but answers 500 `internal_error` and is reported through the new `onError` option, which the provider wires to the framework logger (`errorsToLogger`). A throwing `onAudit` hook is reported the same way. `AccessDecision` gains a `failed` variant. Tested against `@strutvane/framework` 0.5.2.
+
 ## 0.1.0
 
 ### Minor Changes
