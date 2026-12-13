@@ -1,5 +1,23 @@
 # NEXT: log-viewer v2 (`v2/log-viewer`)
 
+## 2026-12-13: framework 0.4 or 0.5 (`release/0.1.0`, PR #4)
+
+- Framework 0.5.0 is on npm `latest`, so the package now accepts both lines: peer and
+  `strutvane.compat` `^0.4.0 || ^0.5.0`, dev `@strutvane/framework` `0.5.0` (tests run on the newest
+  line). CHANGELOG 0.1.0, README and CLAUDE.md say so. Version stays `0.1.0`, no changeset.
+- One test change: `test/installer.test.ts` checked that `strutvane.compat` is a single `^0.x.y`
+  range; it now accepts one or more `^0.x.y` ranges joined by `||` (the check that compat equals the
+  framework peer range is unchanged). No source change: 0.5.0's changes (admin screens, the CSRF
+  Origin check on API writes, `install:<name>`, `app.navigation.add()` before boot) don't touch the
+  `http.onRequest` hook, `LogManagerToken` or the devkit APIs the viewer uses.
+- README: dynamic npm badge instead of the static "pre-release" one; `node strut install:log-viewer`
+  mentioned for a package installed by hand (framework 0.5 or later). CLAUDE.md no longer says the
+  framework is missing from npm.
+- Lockfile resolves only from the npm registry; `npm audit --omit=dev --audit-level=high`: 0.
+- `npm ci` then `npm run ci` 3x in a row, all exit 0: 11 files, 289 tests, coverage 95.67–95.74 /
+  93.7–93.77 / 92.88 / 97.27 (an earlier run, before the test change, failed only on that check).
+- Still not merged: the lead merges once the npm trusted publisher and `RELEASE_ENABLED` are set up.
+
 ## 2026-12-12: framework 0.4 support for the 0.1.0 release (`release/0.1.0`, PR #4)
 
 - First fast-forwarded this worktree to the remote `release/0.1.0` (d21a0c9, the 2026-12-06

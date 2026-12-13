@@ -17,7 +17,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 ## Status
 
 - **v2 on branch `v2/log-viewer`, version `0.1.0`** (plain 0.x; Changesets pre mode exited 2026-12-02), prepared for its first release as `@strutvane/log-viewer` (npm holds only the placeholder). See `NEXT.md` and `RELEASE-READINESS.md`.
-- **The framework isn't on npm yet**, so `package-lock.json` has no `@strutvane/framework` entry and `npm ci` fails (ETARGET) until it is published. Locally: `npm install`, then `npm install --no-save --ignore-scripts <framework tarball>` (pack it from a framework worktree: `npm ci && npx tsdown && npm pack`). Never commit `file:`/`link:` specs.
+- **The framework comes from npm** (dev `0.5.0`, resolved in `package-lock.json`), so a plain `npm ci` builds and tests the package. Never commit `file:`/`link:` specs.
 - **The pipeline left in v2:** channels, formats, redaction, files, the `log:*` commands all live in the framework now. Don't re-add them here.
 - **Deprecated, kept:** the request-logging adapters (`src/http/`, `src/adapters/`) until the framework ships request logging.
 
@@ -53,7 +53,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 
 ## Boundaries (non-negotiable)
 
-- Depends only on `@strutvane/framework` (peer `^0.4.0` + dev `0.4.2`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
+- Depends only on `@strutvane/framework` (peer `^0.4.0 || ^0.5.0` + dev `0.5.0`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
 - Connections used (integration map): container tokens (`LogManagerToken`, `HooksToken`, `LogViewerGateToken`, `PermissionProviderToken`, `LoggerToken`), hooks (`http.onRequest`), installer, HTTP.
 - Public API changes need a changeset, docs and tests.
 

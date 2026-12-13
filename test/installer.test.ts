@@ -236,7 +236,8 @@ describe('the installer (through the framework devkit)', () => {
     expect(manifest.strutvane.id).toBe(installer.name)
     expect(manifest.strutvane.installer).toBe('./dist/installer.mjs')
     // The installer's compat range is the framework peer range, so `node strut add` and npm agree.
-    expect(manifest.strutvane.compat).toMatch(/^\^0\.\d+\.\d+$/)
+    // It is one or more 0.x caret ranges (`^0.4.0 || ^0.5.0` while two framework lines are live).
+    expect(manifest.strutvane.compat).toMatch(/^\^0\.\d+\.\d+(?: \|\| \^0\.\d+\.\d+)*$/)
     expect(manifest.strutvane.compat).toBe(manifest.peerDependencies['@strutvane/framework'])
     expect(manifest.exports['./provider']).toBeDefined()
   })

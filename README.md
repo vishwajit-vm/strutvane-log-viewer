@@ -4,7 +4,7 @@
 
 **Browse, search, tail and download your app's logs at `/_strutvane/logs`. One command to install, closed by default, and it reads the files Strutvane's built-in logging writes.**
 
-[![Status: pre-release](https://img.shields.io/badge/status-pre--release-orange)](https://github.com/vishwajit-vm/strutvane/blob/main/docs/14-roadmap.md)
+[![npm](https://img.shields.io/npm/v/@strutvane/log-viewer)](https://www.npmjs.com/package/@strutvane/log-viewer)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Part of Strutvane](https://img.shields.io/badge/ecosystem-Strutvane-1f3a5f)](https://github.com/vishwajit-vm/strutvane)
@@ -32,7 +32,7 @@ Logging is built into the framework, Laravel style: channels in `config/logging.
 node strut add log-viewer
 ```
 
-That's it. The installer, in one transaction (preview it with `--dry-run --diff`):
+That's it: it installs the package and runs its installer. If you installed the package yourself (`npm install @strutvane/log-viewer`), `node strut install:log-viewer` runs the same installer (framework 0.5 or later). The installer, in one transaction (preview it with `--dry-run --diff`):
 
 | File | Change |
 |---|---|
@@ -176,7 +176,7 @@ app.use(logs())
 | `@strutvane/log-viewer/installer` | The installer `node strut add log-viewer` runs |
 | `@strutvane/log-viewer/http`, `/node`, `/hono`, `/express` | Request-logging adapters (deprecated) |
 
-`@strutvane/framework` is a required peer dependency (`^0.4.0`); `react`, `hono` and `express` are optional peers.
+`@strutvane/framework` is a required peer dependency (`^0.4.0 || ^0.5.0`: framework 0.4 or 0.5); `react`, `hono` and `express` are optional peers.
 
 ## Migrating from `@strutvane/logs`
 
