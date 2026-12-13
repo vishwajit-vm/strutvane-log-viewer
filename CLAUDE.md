@@ -17,7 +17,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 ## Status
 
 - **v2 on branch `v2/log-viewer`, version `0.1.0`** (plain 0.x; Changesets pre mode exited 2026-12-02), prepared for its first release as `@strutvane/log-viewer` (npm holds only the placeholder). See `NEXT.md` and `RELEASE-READINESS.md`.
-- **The framework comes from npm** (dev `0.5.0`, resolved in `package-lock.json`), so a plain `npm ci` builds and tests the package. Never commit `file:`/`link:` specs.
+- **The framework comes from npm** (dev `0.5.2`, resolved in `package-lock.json`), so a plain `npm ci` builds and tests the package. Never commit `file:`/`link:` specs.
 - **The pipeline left in v2:** channels, formats, redaction, files, the `log:*` commands all live in the framework now. Don't re-add them here.
 - **Deprecated, kept:** the request-logging adapters (`src/http/`, `src/adapters/`) until the framework ships request logging.
 
@@ -27,7 +27,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 |---|---|
 | `src/index.ts` | Root entry: the viewer handler and read API |
 | `src/viewer/handler.ts` | Routes, problem codes, channel filter, CSRF, CSP, tail slots, tenant isolation (an actor with a `tenantId` sees only its tenant and never clears), audit events |
-| `src/viewer/access.ts` | Who may open it: IP allow-list → `authorize(request, { actor, ip, permissions })` (`platformGate()`: platform actors with `system.logs`) → local loopback → `LOG_VIEWER_TOKEN` (header or `POST /login`, never the URL) → 404 |
+| `src/viewer/access.ts` | Who may open it: IP allow-list (empty = no restriction) → `authorize(request, { actor, ip, permissions })` (`platformGate()`: platform actors with `system.logs`) → local loopback → `LOG_VIEWER_TOKEN` (header or `POST /login`, never the URL) → 404 |
 | `src/viewer/store.ts` | Reading files: pages newest first merged by time (backwards, bounded), days oldest first merged by time (`readLinesForward`, bounded), cursors, re-sanitising |
 | `src/viewer/filters.ts`, `csv.ts`, `tail.ts`, `ui.ts` | Query parsing, formula-safe CSV, SSE tail, the HTML page |
 | `src/provider.ts` | The framework 0.2 provider: `http.onRequest` after `auth.identity`, `LogManagerToken`, `config('logViewer')`, `LogViewerGateToken` |
@@ -53,7 +53,7 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 
 ## Boundaries (non-negotiable)
 
-- Depends only on `@strutvane/framework` (peer `^0.4.0 || ^0.5.0` + dev `0.5.0`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
+- Depends only on `@strutvane/framework` (peer `^0.4.0 || ^0.5.0` + dev `0.5.2`); React, Hono and Express are optional peers. Never import `@strutvane/auth`, `ui` or any other add-on: the actor arrives through the `http.onRequest` payload.
 - Connections used (integration map): container tokens (`LogManagerToken`, `HooksToken`, `LogViewerGateToken`, `PermissionProviderToken`, `LoggerToken`), hooks (`http.onRequest`), installer, HTTP.
 - Public API changes need a changeset, docs and tests.
 

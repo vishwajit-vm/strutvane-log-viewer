@@ -104,12 +104,19 @@ export type AccessDecision =
   | { readonly kind: 'unauthenticated' }
   /** Pretend the viewer doesn't exist: 404. */
   | { readonly kind: 'hidden' }
+  /**
+   * The app's `authorize` gate threw. Access is refused (fail closed), but this is a bug in the
+   * app, not a "no": the handler reports `error` and answers 500 `internal_error` instead of a
+   * silent 404, so a broken gate can't hide the viewer from its own admins without a trace.
+   */
+  | { readonly kind: 'failed'; readonly error: unknown }
 
 /** Resolved access settings. */
 export interface AccessPolicy {
   readonly authorize: AuthorizeFn | undefined
   readonly token: string | undefined
   readonly local: boolean
+  /** `undefined` means no IP restriction; an empty configured list resolves to `undefined`. */
   readonly allowList: BlockList | undefined
   readonly cookiePath: string
   readonly now: () => number
@@ -333,7 +340,7 @@ export async function decideAccess(
   loginToken: string | undefined,
   subject: AccessSubject = { actor: null },
 ): Promise<AccessDecision> {
-  if (policy.allowList && !ipAllowed(policy.allowList, ip)) return { kind: 'hidden' }
+  if (policy.allowList !== undefined && !ipAllowed(policy.allowList, ip)) return { kind: 'hidden' }
 
   if (policy.authorize) {
     try {
@@ -345,8 +352,8 @@ export async function decideAccess(
       return (await policy.authorize(request, context)) === true
         ? { kind: 'allow', mode: 'authorize' }
         : { kind: 'hidden' }
-    } catch {
-      return { kind: 'hidden' }
+    } catch (error) {
+      return { kind: 'failed', error }
     }
   }
 

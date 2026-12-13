@@ -59,7 +59,12 @@ import {
   token,
 } from '@strutvane/framework/core'
 import { type Env, LogManagerToken } from '@strutvane/framework/log'
-import { createViewerHandler, type ViewerAuditEvent, type ViewerOptions } from './viewer/handler.ts'
+import {
+  createViewerHandler,
+  type ViewerAuditEvent,
+  type ViewerFailurePoint,
+  type ViewerOptions,
+} from './viewer/handler.ts'
 
 export {
   LOG_VIEWER_PERMISSION,
@@ -70,7 +75,7 @@ export {
 /** The viewer's access rules that only code can express (functions), plus the IP allow-list. */
 export type ViewerAccessOptions = Pick<
   ViewerOptions,
-  'authorize' | 'ipAllowList' | 'scopeRecords' | 'onAudit'
+  'authorize' | 'ipAllowList' | 'scopeRecords' | 'onAudit' | 'onError'
 >
 
 /**
@@ -139,7 +144,7 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
       const manager = app.container.has(LogManagerToken) ? app.make(LogManagerToken) : undefined
       const gate = app.container.has(LogViewerGateToken) ? app.make(LogViewerGateToken) : {}
       const access: ViewerAccessOptions = {
-        ...pickAccess(cfg.ipAllowList ? { ipAllowList: cfg.ipAllowList } : {}),
+        ...pickAccess(cfg.ipAllowList === undefined ? {} : { ipAllowList: cfg.ipAllowList }),
         ...pickAccess(gate),
         ...pickAccess(options.viewer ?? {}),
       }
@@ -149,6 +154,10 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
       const onAudit =
         access.onAudit ??
         (app.container.has(LoggerToken) ? auditToLogger(app.make(LoggerToken)) : undefined)
+      // Internal failures (a throwing gate or hook, an unexpected error) are never silent.
+      const onError =
+        access.onError ??
+        (app.container.has(LoggerToken) ? errorsToLogger(app.make(LoggerToken)) : undefined)
       const viewer = createViewerHandler({
         ...(files === undefined
           ? {}
@@ -158,6 +167,7 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
         env: appEnv === undefined ? env : { ...env, APP_ENV: appEnv },
         ...access,
         ...(onAudit === undefined ? {} : { onAudit }),
+        ...(onError === undefined ? {} : { onError }),
       })
       app.make(HooksToken).on(
         HTTP_HOOKS.request,
@@ -269,13 +279,39 @@ export function auditToLogger(logger: Logger): (event: ViewerAuditEvent) => void
   }
 }
 
-/** Keep only the access keys that are actually set. */
+/**
+ * Write the viewer's internal failures to the framework logger (redaction applies there), so a
+ * broken gate or hook shows up in the logs instead of as an unexplained refusal.
+ *
+ * @example
+ * createViewerHandler({ onError: errorsToLogger(app.make(LoggerToken)) })
+ */
+export function errorsToLogger(
+  logger: Logger,
+): (error: unknown, where: ViewerFailurePoint) => void {
+  const log = logger.child({ module: 'log-viewer' })
+  return (error, where) => {
+    log.error('log viewer: internal failure, the request was refused', {
+      where,
+      error: error instanceof Error ? error : String(error),
+    })
+  }
+}
+
+/**
+ * Keep only the access keys that are actually set. An empty `ipAllowList` counts as not set: it
+ * means "no IP restriction", so it must never replace a real list set elsewhere (config, gate or
+ * provider options) and silently lift that restriction.
+ */
 function pickAccess(source: ViewerAccessOptions): ViewerAccessOptions {
   return {
     ...(source.authorize ? { authorize: source.authorize } : {}),
-    ...(source.ipAllowList ? { ipAllowList: source.ipAllowList } : {}),
+    ...(source.ipAllowList !== undefined && source.ipAllowList.length > 0
+      ? { ipAllowList: source.ipAllowList }
+      : {}),
     ...(source.scopeRecords ? { scopeRecords: source.scopeRecords } : {}),
     ...(source.onAudit ? { onAudit: source.onAudit } : {}),
+    ...(source.onError ? { onError: source.onError } : {}),
   }
 }
 

@@ -46,6 +46,7 @@ export type { RecordFilter, RecordQuery, StatusFilter, ViewerRecord } from './vi
 export { matchesQuery, parseRecordQuery, QueryError } from './viewer/filters.ts'
 export type {
   ViewerAuditEvent,
+  ViewerFailurePoint,
   ViewerHandler,
   ViewerOptions,
   ViewerProblemCode,

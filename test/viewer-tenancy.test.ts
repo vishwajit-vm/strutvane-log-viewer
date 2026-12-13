@@ -401,7 +401,13 @@ describe('platformGate with a PermissionProvider', () => {
   })
 
   test('a provider that throws, or a decision that is not a literal allow, refuses', async () => {
-    const v = createViewerHandler({ dir: fixture(), env: {}, authorize: platformGate() })
+    const where: string[] = []
+    const v = createViewerHandler({
+      dir: fixture(),
+      env: {},
+      authorize: platformGate(),
+      onError: (_error, point) => where.push(point),
+    })
     const throwing: ViewerPermissions = {
       can: () => Promise.reject(new Error('provider down')),
     }
@@ -412,6 +418,12 @@ describe('platformGate with a PermissionProvider', () => {
           permissions: throwing,
         })
       ).status,
+    ).toBe(500) // refused, and reported: a failing provider is an outage, not a "no"
+    expect(where).toEqual(['authorize'])
+    // Signed out, the gate never asks the provider: still a plain 404 (no probing for the viewer).
+    expect(
+      (await v.fetch(new Request(`${BASE}/api/records`), { actor: null, permissions: throwing }))
+        .status,
     ).toBe(404)
     const truthy: ViewerPermissions = {
       can: async () => ({ allowed: 1 as unknown as boolean, reason: 'odd' }),
