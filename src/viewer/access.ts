@@ -1,34 +1,33 @@
 /**
- * Who may open the log viewer (RFC-0004 §6). Logs are sensitive even after redaction (ids, routes,
- * error messages, timing), and one app's log files hold **every tenant's** records, so access is
- * **closed by default** and checked on every request.
+ * Who may open the log viewer (RFC-0004 §6, amended by RFC-0026). Logs are sensitive even after
+ * redaction (ids, routes, error messages, timing), and one app's log files hold **every tenant's**
+ * records, so access is **closed by default** and checked on every request.
  *
- * Decision order:
+ * Decision order (RFC-0026 §4; the first rule that applies decides):
  *
- * 1. **IP allow-list** (optional, all modes): a client outside it gets a 404.
- * 2. **`authorize(request, { actor, ip, permissions })`** (if provided) is the only rule: the gate
- *    the app grants. Only a literal `true` allows; `false`, anything else or a thrown error hides
- *    the viewer (404). Inside a Strutvane app `actor` is the signed-in user that `@strutvane/auth`
- *    (or any identity provider on the `http.onRequest` hook) resolved. Use {@link platformGate}:
- *    it admits only **platform** actors (no `tenantId`) holding the `system.logs` permission (or,
- *    without a PermissionProvider, a platform `admin` role). A tenant's own `admin` is a tenant
- *    role and never qualifies.
- * 3. **Local development** (`APP_ENV=local`): allowed, so `npm run dev` just works, but only when the
- *    request is addressed to a loopback host (`localhost`, `127.0.0.1` or `[::1]`, any port) in
- *    both the `Host` header and the URL. A page on another site can make a browser send requests
- *    to a local server under its own host name (DNS rebinding); those carry a foreign `Host` and
- *    get a 404. When the peer address is known (`ip`, from the socket), it must also be loopback
- *    (`127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`): a dev server bound to `0.0.0.0` must not open the
- *    viewer to another machine that simply sends `Host: localhost`. When the peer is unknown,
- *    only the host check applies, because some runtimes and adapters don't expose the socket
- *    peer; refusing there would break `npm run dev` while the `Host` check still blocks rebinding.
- * 4. **Viewer token** (`LOG_VIEWER_TOKEN`, at least 16 characters), in every mode, so a dev
- *    server reached through Docker, WSL or a VM (a non-loopback peer) can still be opened: allowed with
- *    `Authorization: Bearer <token>` or a signed session cookie. The cookie (HttpOnly,
- *    SameSite=Strict, 8 h) comes from `POST <basePath>/login` with the token in the body (the page
- *    shows a sign-in form). The token is never read from the URL: query strings end up in browser
- *    history, proxy logs and `Referer` headers.
- * 5. **Otherwise the viewer doesn't exist** (404), so production is safe even if you forget it.
+ * 1. **Cross-site browser request** (`Sec-Fetch-Site` present and not `same-origin`/`none`):
+ *    refused, for reads too.
+ * 2. **IP allow-list** (optional, all modes): a client outside it is refused.
+ * 3. **`authorize(request, { actor, ip, permissions })`** (the gate the app grants) is the only
+ *    rule when it is set: only a literal `true` allows; `false` or anything else refuses; a thrown
+ *    error is a reported 500 (see `failed`). A token is ignored while a gate is bound. Use
+ *    {@link platformGate}: **platform** actors (no `tenantId`) with `system.logs` (or, without a
+ *    PermissionProvider, a platform `admin` role). A tenant's own `admin` never qualifies.
+ * 4. **Local mode** (aligned with the inspector's): `APP_ENV=local`, no trusted proxies
+ *    (`TRUST_PROXY` 0), no forwarding headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`),
+ *    a **known** loopback peer address (an unknown peer is refused: 0.1 admitted it on the `Host`
+ *    check alone, so a tunnel on the same machine forwarding `Host: localhost` opened it), and a
+ *    loopback name in both the `Host` header (a missing one refuses) and the URL.
+ * 5. **Viewer token** (`LOG_VIEWER_TOKEN`), only in `token.environments` (default `['local']`):
+ *    `Authorization: Bearer <token>`, or the `sv_log_viewer_session` cookie from
+ *    `POST <basePath>/login`. The token is never read from the URL. Wrong presentations count
+ *    towards a limit of 10 a minute per client address; over it, new presentations get a 429
+ *    before any compare.
+ * 6. **Otherwise refused.**
+ *
+ * "Refused" is always a 404 (the app's own, through the provider): missing, wrong and expired
+ * credentials can't be told from a path that doesn't exist. Only `POST /login` with a wrong token
+ * answers 401 (the form again), because the form is only reachable where token access is possible.
  *
  * Whichever rule opens the viewer, an actor that carries a `tenantId` only ever sees its own
  * tenant's records and can't clear files (the handler enforces it, see `handler.ts`).
@@ -37,19 +36,39 @@
  *
  * @module
  */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { BlockList, isIP } from 'node:net'
 import type { Actor, Permission, PermissionProvider } from '@strutvane/framework/contracts'
-import type { Env } from '@strutvane/framework/log'
+import { readBearer } from '../token/bearer.ts'
+import { compareSecret } from '../token/compare.ts'
+import { MIN_TOKEN_LENGTH } from '../token/config.ts'
+import { readCookies } from '../token/cookie.ts'
+import type { FailureLimiter } from '../token/limiter.ts'
+import { SESSION_TTL_MS, type ToolSession } from '../token/session.ts'
 
-/** Minimum viewer token length. Shorter tokens are rejected (too easy to guess). */
-export const MIN_TOKEN_LENGTH = 16
+export { MIN_TOKEN_LENGTH, SESSION_TTL_MS }
+
+/**
+ * The shortest token still accepted during the one-minor grace of RFC-0026 §1: 16–31 characters
+ * work in 0.2 with a boot warning (`node strut log-viewer:token` makes a 43-character one) and
+ * are refused from 0.3, like anything under 16 today.
+ */
+export const GRACE_MIN_TOKEN_LENGTH = 16
 
 /** Session cookie name. */
 export const SESSION_COOKIE = 'sv_log_viewer_session'
 
-/** How long a viewer session cookie stays valid. */
-export const SESSION_TTL_MS: number = 8 * 60 * 60 * 1000
+/** The tool name inside the signed cookie and its key (RFC-0026 §2.3). */
+export const TOOL = 'log-viewer'
+
+/** Headers that show a request came through a proxy or tunnel (local mode refuses them). */
+export const FORWARDING_HEADERS: readonly string[] = Object.freeze([
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'via',
+])
 
 /**
  * The permission {@link platformGate} asks the app's PermissionProvider for. Grant it only to
@@ -97,13 +116,16 @@ export type AuthorizeFn = (
 
 /** The outcome of an access check. */
 export type AccessDecision =
-  | { readonly kind: 'allow'; readonly mode: 'authorize' | 'local' | 'token' }
-  /** A valid token posted to `<basePath>/login`: set this cookie and redirect. */
-  | { readonly kind: 'login'; readonly cookie: string }
-  /** Token mode, but no valid credentials: 401. */
-  | { readonly kind: 'unauthenticated' }
-  /** Pretend the viewer doesn't exist: 404. */
+  | {
+      readonly kind: 'allow'
+      readonly mode: 'authorize' | 'local' | 'token'
+      /** For token access: a session cookie (its value, for the CSRF token) or a bearer. */
+      readonly session?: string
+    }
+  /** Pretend the viewer doesn't exist: the app's 404. */
   | { readonly kind: 'hidden' }
+  /** Too many wrong tokens from this address: 429 with `Retry-After` (seconds). */
+  | { readonly kind: 'limited'; readonly retryAfter: number }
   /**
    * The app's `authorize` gate threw. Access is refused (fail closed), but this is a bug in the
    * app, not a "no": the handler reports `error` and answers 500 `internal_error` instead of a
@@ -111,22 +133,35 @@ export type AccessDecision =
    */
   | { readonly kind: 'failed'; readonly error: unknown }
 
+/** Token access, when it is possible (a token is set and `APP_ENV` is in `token.environments`). */
+export interface TokenPolicy {
+  readonly token: string
+  readonly sessions: ToolSession
+  readonly limiter: FailureLimiter
+}
+
 /** Resolved access settings. */
 export interface AccessPolicy {
   readonly authorize: AuthorizeFn | undefined
-  readonly token: string | undefined
+  /** Token access, or `undefined` when no token opens anything here. */
+  readonly token: TokenPolicy | undefined
+  /** `APP_ENV=local`: local mode may apply. */
   readonly local: boolean
+  /** Proxies the app trusts (`TRUST_PROXY`); anything but 0 closes local mode. */
+  readonly trustedProxies: number
   /** `undefined` means no IP restriction; an empty configured list resolves to `undefined`. */
   readonly allowList: BlockList | undefined
   readonly cookiePath: string
   readonly now: () => number
 }
 
-/** Compare two secrets in constant time (digests first, so different lengths don't leak). */
+/**
+ * Compare two secrets in constant time (digests first, so different lengths don't leak).
+ *
+ * @deprecated use the shared rule this delegates to (RFC-0026 §3); kept for 0.1 callers.
+ */
 export function safeEqual(a: string, b: string): boolean {
-  const da = createHash('sha256').update(a).digest()
-  const db = createHash('sha256').update(b).digest()
-  return timingSafeEqual(da, db) && a.length === b.length
+  return compareSecret(a, b)
 }
 
 /**
@@ -179,10 +214,13 @@ export function isLoopbackHost(host: string | null | undefined): boolean {
   return port === undefined || (Number(port) >= 1 && Number(port) <= 65_535)
 }
 
-/** Is the request addressed to a loopback host, in its `Host` header (when sent) and its URL? */
+/**
+ * Is the request addressed to a loopback host, in its `Host` header and its URL? A missing `Host`
+ * header is not (fail closed, as in the inspector).
+ */
 export function addressedToLoopback(request: Request): boolean {
   const header = request.headers.get('host')
-  if (header !== null && !isLoopbackHost(header)) return false
+  if (header === null || !isLoopbackHost(header)) return false
   try {
     return isLoopbackHost(new URL(request.url).host)
   } catch {
@@ -258,66 +296,53 @@ export function platformGate(options: PlatformGateOptions = {}): AuthorizeFn {
   }
 }
 
-/** Validate the configured token. A token that's too short is a configuration error. */
-export function validateToken(token: string | undefined, source: string): string | undefined {
-  if (token === undefined || token === '') return undefined
-  if (token.length < MIN_TOKEN_LENGTH) {
-    throw new TypeError(`${source} must be at least ${MIN_TOKEN_LENGTH} characters long`)
+/** Does the request carry any {@link FORWARDING_HEADERS}? */
+export function isForwarded(request: Request): boolean {
+  return FORWARDING_HEADERS.some((name) => request.headers.has(name))
+}
+
+/** Did a browser send this request from another site (`Sec-Fetch-Site` not same-origin/none)? */
+export function isCrossSite(request: Request): boolean {
+  const site = request.headers.get('sec-fetch-site')
+  if (site === null) return false
+  const value = site.trim().toLowerCase()
+  return value !== 'same-origin' && value !== 'none'
+}
+
+/**
+ * Local mode (rule 4 in the module docs): the same rules as the inspector's.
+ *
+ * @example
+ * localAdmits(policy, request, '127.0.0.1')
+ */
+export function localAdmits(
+  policy: Pick<AccessPolicy, 'local' | 'trustedProxies'>,
+  request: Request,
+  ip: string | undefined,
+): boolean {
+  return (
+    policy.local &&
+    policy.trustedProxies === 0 &&
+    !isForwarded(request) &&
+    isLoopbackAddress(ip) &&
+    addressedToLoopback(request)
+  )
+}
+
+/**
+ * Read the app's trusted-proxy count from `config('app.trustProxy')` and `TRUST_PROXY`. Anything
+ * that isn't a clean 0 counts as "proxies trusted", so local mode closes (fail closed).
+ *
+ * @example
+ * trustedProxyCount(undefined, '1') // 1
+ */
+export function trustedProxyCount(configured: unknown, env: string | undefined): number {
+  const read = (value: unknown): number => {
+    if (value === undefined || value === null || value === '' || value === false) return 0
+    const n = typeof value === 'number' ? value : Number(String(value).trim())
+    return Number.isFinite(n) && n >= 0 ? Math.ceil(n) : 1
   }
-  return token
-}
-
-/** Read the viewer token from the environment. A short token is ignored, so the viewer stays closed. */
-export function tokenFromEnv(env: Env, name = 'LOG_VIEWER_TOKEN'): string | undefined {
-  try {
-    return validateToken(env[name]?.trim(), name)
-  } catch {
-    return undefined
-  }
-}
-
-function sign(token: string, expires: number): string {
-  return createHmac('sha256', token).update(`strutvane-log-viewer:${expires}`).digest('base64url')
-}
-
-/** Create a session cookie value for `token`, valid until `expires` (epoch ms). */
-export function sessionValue(token: string, expires: number): string {
-  return `${expires}.${sign(token, expires)}`
-}
-
-/** Is `value` a valid, unexpired session cookie for `token`? */
-export function verifySession(token: string, value: string, nowMs: number): boolean {
-  const dot = value.indexOf('.')
-  if (dot <= 0) return false
-  const expiresText = value.slice(0, dot)
-  if (!/^\d{1,16}$/.test(expiresText)) return false
-  const expires = Number(expiresText)
-  if (expires <= nowMs) return false
-  return safeEqual(value.slice(dot + 1), sign(token, expires))
-}
-
-/** Read one cookie from a `Cookie` header. */
-export function readCookie(header: string | null, name: string): string | undefined {
-  if (!header) return undefined
-  for (const part of header.split(';')) {
-    const eq = part.indexOf('=')
-    if (eq === -1) continue
-    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim()
-  }
-  return undefined
-}
-
-/** Build the `Set-Cookie` header for a new session. */
-export function sessionCookie(policy: AccessPolicy, token: string, secure: boolean): string {
-  const expires = policy.now() + SESSION_TTL_MS
-  return [
-    `${SESSION_COOKIE}=${sessionValue(token, expires)}`,
-    `Path=${policy.cookiePath}`,
-    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
-    'HttpOnly',
-    'SameSite=Strict',
-    ...(secure ? ['Secure'] : []),
-  ].join('; ')
+  return Math.max(read(configured), read(env))
 }
 
 /** Who is asking, as {@link decideAccess} hands it to `authorize`. */
@@ -327,19 +352,21 @@ export interface AccessSubject {
 }
 
 /**
- * Decide whether `request` may use the viewer.
+ * Decide whether `request` may use the viewer (the order in the module docs). The URL is never
+ * read for a token; `POST /login` is handled by the handler, not here.
  *
- * @param loginToken a token posted to `<basePath>/login`, the only way to start a cookie session;
- *   `undefined` for every other request. The URL is never read for a token.
  * @param subject the signed-in actor and the app's PermissionProvider, for `authorize`
+ *
+ * @example
+ * const decision = await decideAccess(policy, request, '127.0.0.1')
  */
 export async function decideAccess(
   policy: AccessPolicy,
   request: Request,
   ip: string | undefined,
-  loginToken: string | undefined,
   subject: AccessSubject = { actor: null },
 ): Promise<AccessDecision> {
+  if (isCrossSite(request)) return { kind: 'hidden' }
   if (policy.allowList !== undefined && !ipAllowed(policy.allowList, ip)) return { kind: 'hidden' }
 
   if (policy.authorize) {
@@ -357,39 +384,23 @@ export async function decideAccess(
     }
   }
 
-  if (policy.local) {
-    // Unknown peer: host-only check (see the module docs for why it doesn't fail closed).
-    const peerOk = ip === undefined || isLoopbackAddress(ip)
-    if (peerOk && addressedToLoopback(request)) return { kind: 'allow', mode: 'local' }
-    // Not a loopback request (a dev server in Docker, WSL or a VM): only the token can open it,
-    // and a request that presents no credential at all still sees no viewer (404, not 401).
-    const presents =
-      request.headers.get('authorization')?.toLowerCase().startsWith('bearer ') === true ||
-      readCookie(request.headers.get('cookie'), SESSION_COOKIE) !== undefined ||
-      loginToken !== undefined
-    if (!policy.token || !presents) return { kind: 'hidden' }
+  if (localAdmits(policy, request, ip)) return { kind: 'allow', mode: 'local' }
+
+  const access = policy.token
+  if (access === undefined) return { kind: 'hidden' }
+  const bearer = readBearer(request)
+  if (bearer !== undefined) {
+    const wait = access.limiter.blocked(ip)
+    if (wait !== undefined) return { kind: 'limited', retryAfter: wait }
+    if (compareSecret(bearer, access.token)) return { kind: 'allow', mode: 'token' }
+    access.limiter.fail(ip)
+    return { kind: 'hidden' }
   }
-
-  const token = policy.token
-  if (!token) return { kind: 'hidden' }
-
-  const auth = request.headers.get('authorization')
-  if (auth?.toLowerCase().startsWith('bearer ')) {
-    return safeEqual(auth.slice(7).trim(), token)
-      ? { kind: 'allow', mode: 'token' }
-      : { kind: 'unauthenticated' }
+  // A stale cookie (expired, or signed with a rotated token) is not a failed attempt: a page
+  // polling with it must not lock its developer out.
+  const now = policy.now()
+  for (const value of readCookies(request.headers.get('cookie'), SESSION_COOKIE)) {
+    if (access.sessions.verify(value, now)) return { kind: 'allow', mode: 'token', session: value }
   }
-
-  if (loginToken !== undefined) {
-    return safeEqual(loginToken, token)
-      ? {
-          kind: 'login',
-          cookie: sessionCookie(policy, token, new URL(request.url).protocol === 'https:'),
-        }
-      : { kind: 'unauthenticated' }
-  }
-
-  const cookie = readCookie(request.headers.get('cookie'), SESSION_COOKIE)
-  if (cookie && verifySession(token, cookie, policy.now())) return { kind: 'allow', mode: 'token' }
-  return { kind: 'unauthenticated' }
+  return { kind: 'hidden' }
 }

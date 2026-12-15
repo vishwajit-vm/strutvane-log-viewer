@@ -20,6 +20,7 @@ export type {
   AccessSubject,
   AuthorizeFn,
   PlatformGateOptions,
+  TokenPolicy,
   ViewerAuthContext,
   ViewerPermissions,
 } from './viewer/access.ts'
@@ -28,18 +29,23 @@ export {
   addressedToLoopback,
   buildAllowList,
   decideAccess,
+  FORWARDING_HEADERS,
+  GRACE_MIN_TOKEN_LENGTH,
   ipAllowed,
+  isCrossSite,
+  isForwarded,
   isLoopbackAddress,
   isLoopbackHost,
   isPlatformActor,
   LOG_VIEWER_PERMISSION,
+  localAdmits,
   MIN_TOKEN_LENGTH,
   platformGate,
   SESSION_COOKIE,
   SESSION_TTL_MS,
   safeEqual,
-  sessionValue,
-  verifySession,
+  TOOL,
+  trustedProxyCount,
 } from './viewer/access.ts'
 export { CSV_COLUMNS, csvCell, csvHeader, csvRow } from './viewer/csv.ts'
 export type { RecordFilter, RecordQuery, StatusFilter, ViewerRecord } from './viewer/filters.ts'

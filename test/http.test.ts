@@ -358,7 +358,10 @@ describe('Hono adapter', () => {
       }),
     )
     app.get('/x', (ctx) => ctx.text('x'))
-    expect((await app.request('/_strutvane/logs')).status).toBe(200)
+    // Real servers always send Host; Hono's test request doesn't, and local mode needs it.
+    expect((await app.request('/_strutvane/logs', { headers: { host: 'localhost' } })).status).toBe(
+      200,
+    )
     expect((await app.request('/x')).status).toBe(200)
     expect((await c.records()).map((r) => r.msg)).toEqual(['GET /x 200']) // viewer calls aren't logged
 

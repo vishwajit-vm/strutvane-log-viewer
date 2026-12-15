@@ -5,24 +5,10 @@
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import {
-  buildAllowList,
-  decideAccess,
-  ipAllowed,
-  readCookie,
-  SESSION_COOKIE,
-  safeEqual,
-  sessionValue,
-  validateToken,
-  verifySession,
-} from '../src/viewer/access.ts'
+import { buildAllowList, ipAllowed } from '../src/viewer/access.ts'
 import { csvCell, csvHeader, csvRow } from '../src/viewer/csv.ts'
 import { matchesQuery, parseRecordQuery, QueryError } from '../src/viewer/filters.ts'
-import {
-  createViewerHandler,
-  type ViewerAuditEvent,
-  type ViewerOptions,
-} from '../src/viewer/handler.ts'
+import type { ViewerAuditEvent, ViewerOptions } from '../src/viewer/handler.ts'
 import {
   cleanLine,
   decodeCursor,
@@ -34,9 +20,9 @@ import {
 } from '../src/viewer/store.ts'
 import { createTailStream } from '../src/viewer/tail.ts'
 import { escapeHtml, renderViewerPage } from '../src/viewer/ui.ts'
-import { sleep, tempDir } from './helpers.ts'
+import { createRawViewerHandler, createViewerHandler, sleep, tempDir } from './helpers.ts'
 
-const TOKEN = 'correct-horse-battery-staple' // trufflehog:ignore
+const TOKEN = 'correct-horse-battery-staple-0123456789' // trufflehog:ignore
 const NOW = Date.parse('2026-11-14T12:00:00.000Z')
 const BASE = 'http://localhost:3000/_strutvane/logs'
 const cleanups: Array<() => void> = []
@@ -128,241 +114,8 @@ describe('access control', () => {
     expect((await v.fetch(new Request(BASE))).status).toBe(200)
   })
 
-  test('token mode: bearer works, wrong or missing token is 401', async () => {
-    const v = createViewerHandler({ dir: fixture(), env: { LOG_VIEWER_TOKEN: TOKEN } })
-    const ok = await v.fetch(
-      new Request(`${BASE}/api/files`, { headers: { authorization: `Bearer ${TOKEN}` } }),
-    )
-    expect(ok.status).toBe(200)
-    const wrong = await v.fetch(
-      new Request(`${BASE}/api/files`, {
-        headers: { authorization: 'Bearer nope-nope-nope-nope' }, // trufflehog:ignore
-      }),
-    )
-    expect(wrong.status).toBe(401)
-    expect(wrong.headers.get('www-authenticate')).toContain('Bearer')
-    expect((await v.fetch(new Request(`${BASE}/api/files`))).status).toBe(401)
-  })
-
-  test('token login: POST /login sets an HttpOnly SameSite=Strict cookie and redirects to the page', async () => {
-    let now = NOW
-    const v = createViewerHandler({ dir: fixture(), token: TOKEN, env: {}, now: () => now })
-    const post = (url: string, body: string, type = 'application/x-www-form-urlencoded') =>
-      new Request(url, { method: 'POST', headers: { 'content-type': type }, body })
-    const login = await v.fetch(post('https://app.test/_strutvane/logs/login', `token=${TOKEN}`))
-    expect(login.status).toBe(303)
-    expect(login.headers.get('location')).toBe('/_strutvane/logs')
-    const cookie = login.headers.get('set-cookie') ?? ''
-    expect(cookie).toMatch(/HttpOnly/)
-    expect(cookie).toMatch(/SameSite=Strict/)
-    expect(cookie).toMatch(/Secure/)
-    expect(cookie).toMatch(/Path=\/_strutvane\/logs/)
-    expect(cookie).not.toContain(TOKEN)
-    const value = cookie.split(';')[0] ?? ''
-    expect(
-      (await v.fetch(new Request(`${BASE}/api/files`, { headers: { cookie: value } }))).status,
-    ).toBe(200)
-
-    // JSON bodies work too.
-    const json = await v.fetch(
-      post(`${BASE}/login`, JSON.stringify({ token: TOKEN }), 'application/json'),
-    )
-    expect(json.status).toBe(303)
-    expect(json.headers.get('set-cookie')).toContain(SESSION_COOKIE)
-    // The token is never read from a URL: not on the page, not on the API, not on /login.
-    for (const url of [
-      `${BASE}/?token=${TOKEN}`,
-      `${BASE}/api/files?token=${TOKEN}`,
-      `${BASE}/login?token=${TOKEN}`,
-    ]) {
-      const res = await v.fetch(new Request(url))
-      expect(res.headers.get('set-cookie'), url).toBeNull()
-      expect(res.status, url).not.toBe(303)
-    }
-    const queryPost = await v.fetch(post(`${BASE}/login?token=${TOKEN}`, ''))
-    expect(queryPost.headers.get('set-cookie')).toBeNull()
-    expect(queryPost.status).toBe(400)
-    // A wrong token doesn't log in: the form again, 401, no cookie.
-    const wrong = await v.fetch(post(`${BASE}/login`, 'token=wrong-wrong-wrong-wrong')) // trufflehog:ignore
-    expect(wrong.status).toBe(401)
-    expect(wrong.headers.get('set-cookie')).toBeNull()
-    expect(await wrong.text()).toContain('did not open the viewer')
-    // Sessions expire.
-    now += 9 * 60 * 60 * 1000
-    expect(
-      (await v.fetch(new Request(`${BASE}/api/files`, { headers: { cookie: value } }))).status,
-    ).toBe(401)
-    // Plain-HTTP logins don't set Secure.
-    const http = await createViewerHandler({ dir: fixture(), token: TOKEN, env: {} }).fetch(
-      post(`${BASE}/login`, `token=${TOKEN}`),
-    )
-    expect(http.headers.get('set-cookie')).not.toMatch(/Secure/)
-  })
-
-  test('the login route: form on GET, same-origin POST only, bounded body, closed where no token can open it', async () => {
-    const v = createViewerHandler({ dir: fixture(), token: TOKEN, env: {}, now: () => NOW })
-    // The page without credentials shows the sign-in form (401), the API a problem (401).
-    const page = await v.fetch(new Request(`${BASE}/`))
-    expect(page.status).toBe(401)
-    expect(page.headers.get('content-type')).toContain('text/html')
-    const html = await page.text()
-    expect(html).toContain('method="post"')
-    expect(html).toContain('action="/_strutvane/logs/login"')
-    expect(page.headers.get('content-security-policy')).toContain("form-action 'self'")
-    const form = await v.fetch(new Request(`${BASE}/login`))
-    expect(form.status).toBe(200)
-    // Cross-origin and cross-site posts are refused.
-    const cross = await v.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          origin: 'https://evil.test',
-        },
-        body: `token=${TOKEN}`,
-      }),
-    )
-    expect(cross.status).toBe(403)
-    const site = await v.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          'sec-fetch-site': 'cross-site',
-        },
-        body: `token=${TOKEN}`,
-      }),
-    )
-    expect(site.status).toBe(403)
-    // Other content types, oversized bodies and other methods.
-    const text = await v.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'text/plain' },
-        body: TOKEN,
-      }),
-    )
-    expect(text.status).toBe(415)
-    const big = await v.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `token=${'x'.repeat(5000)}`,
-      }),
-    )
-    expect(big.status).toBe(413)
-    const badJson = await v.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{',
-      }),
-    )
-    expect(badJson.status).toBe(400)
-    const put = await v.fetch(new Request(`${BASE}/login`, { method: 'PUT' }))
-    expect(put.status).toBe(405)
-    // Already signed in (bearer): GET /login goes straight to the page.
-    const signedIn = await v.fetch(
-      new Request(`${BASE}/login`, { headers: { authorization: `Bearer ${TOKEN}` } }),
-    )
-    expect(signedIn.status).toBe(303)
-
-    // No token configured, or the app's gate decides: /login doesn't exist.
-    const closed = createViewerHandler({ dir: fixture(), env: {} })
-    expect((await closed.fetch(new Request(`${BASE}/login`))).status).toBe(404)
-    const gated = createViewerHandler({
-      dir: fixture(),
-      env: {},
-      token: TOKEN,
-      authorize: () => false,
-    })
-    expect((await gated.fetch(new Request(`${BASE}/login`))).status).toBe(404)
-    expect(
-      (
-        await gated.fetch(
-          new Request(`${BASE}/login`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/x-www-form-urlencoded' },
-            body: `token=${TOKEN}`,
-          }),
-        )
-      ).status,
-    ).toBe(404)
-    // Outside the IP allow-list: 404 for the form and the post.
-    const listed = createViewerHandler({
-      dir: fixture(),
-      env: {},
-      token: TOKEN,
-      ipAllowList: ['10.0.0.0/8'],
-    })
-    expect((await listed.fetch(new Request(`${BASE}/login`), { ip: '192.0.2.1' })).status).toBe(404)
-    expect(
-      (
-        await listed.fetch(
-          new Request(`${BASE}/login`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/x-www-form-urlencoded' },
-            body: `token=${TOKEN}`,
-          }),
-          { ip: '192.0.2.1' },
-        )
-      ).status,
-    ).toBe(404)
-    // Local development on loopback is already open: a post just goes to the page.
-    const local = createViewerHandler({ dir: fixture(), env: { APP_ENV: 'local' }, token: TOKEN })
-    const localPost = await local.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `token=${TOKEN}`,
-      }),
-      { ip: '127.0.0.1' },
-    )
-    expect(localPost.status).toBe(303)
-    expect(localPost.headers.get('set-cookie')).toBeNull()
-    // Local development reached from Docker/WSL (non-loopback peer): the form is offered, and the
-    // token opens it.
-    const docker = await local.fetch(new Request(`${BASE}/login`), { ip: '172.18.0.1' })
-    expect(docker.status).toBe(200)
-    const dockerPost = await local.fetch(
-      new Request(`${BASE}/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `token=${TOKEN}`,
-      }),
-      { ip: '172.18.0.1' },
-    )
-    expect(dockerPost.status).toBe(303)
-    expect(dockerPost.headers.get('set-cookie')).toContain(SESSION_COOKIE)
-  })
-
-  test('forged and tampered session cookies are rejected', async () => {
-    const v = createViewerHandler({ dir: fixture(), token: TOKEN, env: {}, now: () => NOW })
-    const exp = NOW + 1_000_000
-    const forged = [
-      `${exp}.AAAA`,
-      sessionValue('another-token-1234567', exp),
-      `${exp + 1}.${sessionValue(TOKEN, exp).split('.')[1]}`,
-      'garbage',
-      '.x',
-      `abc.${'x'.repeat(43)}`,
-    ]
-    for (const value of forged) {
-      const res = await v.fetch(
-        new Request(`${BASE}/api/files`, { headers: { cookie: `${SESSION_COOKIE}=${value}` } }),
-      )
-      expect(res.status).toBe(401)
-    }
-  })
-
-  test('short tokens: an explicit one throws, one from the environment keeps the viewer closed', async () => {
-    expect(() => createViewerHandler({ token: 'short', env: {} })).toThrow(TypeError) // trufflehog:ignore
-    const v = createViewerHandler({ dir: fixture(), env: { LOG_VIEWER_TOKEN: 'short' } }) // trufflehog:ignore
-    expect(
-      (await v.fetch(new Request(BASE, { headers: { authorization: 'Bearer short' } }))).status, // trufflehog:ignore
-    ).toBe(404)
-    expect(validateToken('', 'x')).toBeUndefined()
-  })
+  // Token access (bearer, sign-in form, cookies, CSRF, the failure limit, environments, Docker):
+  // test/token-access.test.ts.
 
   test('authorize(): replaces the defaults; false hides the viewer, a thrown error is a reported 500', async () => {
     const dir = fixture()
@@ -393,10 +146,11 @@ describe('access control', () => {
     expect(reported).toHaveLength(1)
     expect(reported[0]?.[1]).toBe('authorize')
     expect(String(reported[0]?.[0])).toContain('auth service down')
-    // The page and the login form refuse the same way.
+    // The page refuses the same way. With a gate bound the sign-in form doesn't exist (RFC-0026
+    // §4.3: the gate is the only rule), so /login is the app's 404 without asking the gate.
     expect((await throws.fetch(new Request(BASE))).status).toBe(500)
-    expect((await throws.fetch(new Request(`${BASE}/login`))).status).toBe(500)
-    expect(reported).toHaveLength(3)
+    expect(await throws.serve(new Request(`${BASE}/login`))).toBeUndefined()
+    expect(reported).toHaveLength(2)
   })
 
   test('an empty ipAllowList is no IP restriction, never "deny everyone" (N-04)', async () => {
@@ -462,7 +216,17 @@ describe('access control', () => {
     expect((await v.fetch(new Request(BASE), { ip: '::ffff:10.9.9.9' })).status).toBe(200)
     expect((await v.fetch(new Request(BASE), { ip: '::1' })).status).toBe(200)
     expect((await v.fetch(new Request(BASE), { ip: '192.168.1.1' })).status).toBe(404)
-    expect((await v.fetch(new Request(BASE))).status).toBe(404) // unknown IP: denied
+    expect((await v.fetch(new Request(BASE))).status).toBe(404) // 127.0.0.1 is not listed
+    expect(
+      (
+        await createRawViewerHandler({
+          dir: fixture(),
+          ipAllowList: ['10.0.0.0/8'],
+          authorize: () => true,
+          env: {},
+        }).fetch(new Request(BASE, { headers: { host: 'localhost:3000' } }))
+      ).status,
+    ).toBe(404) // unknown IP: denied
     expect(
       (await v.fetch(new Request(BASE, { headers: { 'x-forwarded-for': '10.0.0.1' } }))).status,
     ).toBe(404) // headers aren't trusted
@@ -471,34 +235,6 @@ describe('access control', () => {
     expect(() => buildAllowList(['::/x'])).toThrow(TypeError)
     expect(ipAllowed(buildAllowList(['fd00::/8']), 'fd00::1')).toBe(true)
     expect(ipAllowed(buildAllowList(['1.2.3.4']), 'garbage')).toBe(false)
-  })
-
-  test('helpers: constant-time comparison and cookie parsing', async () => {
-    expect(safeEqual('abc', 'abc')).toBe(true)
-    expect(safeEqual('abc', 'abd')).toBe(false)
-    expect(safeEqual('abc', 'abcd')).toBe(false)
-    expect(readCookie('a=1; b = 2 ; junk', 'b')).toBe('2')
-    expect(readCookie(null, 'b')).toBeUndefined()
-    expect(readCookie('a=1', 'b')).toBeUndefined()
-    expect(verifySession(TOKEN, sessionValue(TOKEN, NOW + 10), NOW)).toBe(true)
-    const policy = {
-      authorize: undefined,
-      token: TOKEN,
-      local: false,
-      allowList: undefined,
-      cookiePath: '/',
-      now: () => NOW,
-    }
-    expect(
-      (
-        await decideAccess(
-          policy,
-          new Request(`${BASE}/?token=${TOKEN}`, { method: 'POST' }),
-          undefined,
-          undefined,
-        )
-      ).kind,
-    ).toBe('unauthenticated')
   })
 })
 
@@ -918,7 +654,8 @@ describe('clear', () => {
       [{}, 403],
       [{ 'x-csrf-token': 'forged' }, 403],
       [{ 'x-csrf-token': token, origin: 'https://evil.example' }, 403],
-      [{ 'x-csrf-token': token, 'sec-fetch-site': 'cross-site' }, 403],
+      // A cross-site request never reaches the viewer at all (RFC-0026 §4.1): the app's 404.
+      [{ 'x-csrf-token': token, 'sec-fetch-site': 'cross-site' }, 404],
     ]
     for (const [headers, status] of cases)
       expect((await v.fetch(post(headers))).status).toBe(status)

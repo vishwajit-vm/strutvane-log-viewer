@@ -10,6 +10,7 @@ export default defineConfig({
     'react/index': 'src/react/index.ts',
     provider: 'src/provider.ts',
     installer: 'src/installer.ts',
+    commands: 'src/commands.ts',
     http: 'src/http/index.ts',
     node: 'src/adapters/node.ts',
     hono: 'src/adapters/hono.ts',

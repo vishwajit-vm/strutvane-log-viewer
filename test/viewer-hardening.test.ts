@@ -6,20 +6,19 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
+import { FailureLimiter } from '../src/token/limiter.ts'
+import { toolSession } from '../src/token/session.ts'
 import {
   addressedToLoopback,
   decideAccess,
   isLoopbackAddress,
   isLoopbackHost,
+  TOOL,
 } from '../src/viewer/access.ts'
-import {
-  createViewerHandler,
-  type ViewerAuditEvent,
-  type ViewerOptions,
-} from '../src/viewer/handler.ts'
+import type { ViewerAuditEvent, ViewerOptions } from '../src/viewer/handler.ts'
 import { decodeCursor, readLinesBackward, readPage } from '../src/viewer/store.ts'
 import { createTailStream } from '../src/viewer/tail.ts'
-import { sleep, tempDir } from './helpers.ts'
+import { createRawViewerHandler, createViewerHandler, sleep, tempDir } from './helpers.ts'
 
 const TOKEN = 'correct-horse-battery-staple' // trufflehog:ignore
 const NOW = Date.parse('2026-11-14T12:00:00.000Z')
@@ -99,7 +98,13 @@ describe('local mode only answers loopback hosts', () => {
       )
       expect(res.status, host).toBe(200)
     }
-    expect(addressedToLoopback(new Request('http://localhost/_strutvane/logs'))).toBe(true)
+    expect(
+      addressedToLoopback(
+        new Request('http://localhost/_strutvane/logs', { headers: { host: 'localhost' } }),
+      ),
+    ).toBe(true)
+    // No Host header at all: not addressed to loopback (fail closed, as in the inspector).
+    expect(addressedToLoopback(new Request('http://localhost/_strutvane/logs'))).toBe(false)
   })
 
   test('token mode does not depend on the host', async () => {
@@ -115,12 +120,12 @@ describe('local mode only answers loopback hosts', () => {
         authorize: undefined,
         token: undefined,
         local: true,
+        trustedProxies: 0,
         allowList: undefined,
         cookiePath: '/_strutvane/logs',
         now: () => NOW,
       },
       new Request('http://evil.test/_strutvane/logs'),
-      undefined,
       undefined,
     )
     expect(decision.kind).toBe('hidden')
@@ -173,10 +178,42 @@ describe('local mode requires a loopback peer when the peer is known', () => {
     }
   })
 
-  test('an unknown peer keeps the host-only check', async () => {
+  test('an unknown peer is refused (0.1 fell back to the Host check alone)', async () => {
+    // Regression for the whole class: a tunnel or proxy on the same machine that forwards
+    // `Host: localhost` without telling the app the peer must not open local mode (RFC-0026 §4.4).
+    const v = createRawViewerHandler({ dir: fixture(), env: { APP_ENV: 'local' } })
+    const local = { headers: { host: 'localhost:3000' } }
+    expect((await v.fetch(new Request(url, local))).status).toBe(404)
+    expect((await v.fetch(new Request(url, local), {})).status).toBe(404)
+    expect((await v.fetch(new Request(url, local), { ip: '127.0.0.1' })).status).toBe(200)
+  })
+
+  test('a missing Host header is refused, even from a loopback peer', async () => {
+    const v = createRawViewerHandler({ dir: fixture(), env: { APP_ENV: 'local' } })
+    expect((await v.fetch(new Request(url), { ip: '127.0.0.1' })).status).toBe(404)
+  })
+
+  test.each([
+    ['forwarded', 'for=203.0.113.9'],
+    ['x-forwarded-for', '203.0.113.9'],
+    ['x-forwarded-host', 'localhost'],
+    ['x-forwarded-proto', 'https'],
+    ['x-real-ip', '203.0.113.9'],
+    ['via', '1.1 tunnel'],
+  ])('a forwarding header (%s) closes local mode', async (name, value) => {
     const v = viewer(fixture())
-    expect((await v.fetch(new Request(url))).status).toBe(200)
-    expect((await v.fetch(new Request(url, { headers: { host: 'evil.test' } }))).status).toBe(404)
+    expect((await v.fetch(new Request(url, { headers: { [name]: value } }))).status).toBe(404)
+  })
+
+  test('TRUST_PROXY (env or option) closes local mode', async () => {
+    const fromEnv = viewer(fixture(), { env: { APP_ENV: 'local', TRUST_PROXY: '1' } })
+    expect((await fromEnv.fetch(new Request(url))).status).toBe(404)
+    const fromOption = viewer(fixture(), { trustedProxies: 1 })
+    expect((await fromOption.fetch(new Request(url))).status).toBe(404)
+    const junk = viewer(fixture(), { env: { APP_ENV: 'local', TRUST_PROXY: 'yes' } })
+    expect((await junk.fetch(new Request(url))).status).toBe(404)
+    const zero = viewer(fixture(), { env: { APP_ENV: 'local', TRUST_PROXY: '0' } })
+    expect((await zero.fetch(new Request(url))).status).toBe(200)
   })
 
   test('a loopback peer does not excuse a foreign Host', async () => {
@@ -385,30 +422,32 @@ describe('files are read backwards in bounded chunks', () => {
 describe('local mode falls back to the token for non-loopback requests', () => {
   const policy = (token: string | undefined) => ({
     authorize: undefined,
-    token,
+    token:
+      token === undefined
+        ? undefined
+        : {
+            token,
+            sessions: toolSession(TOOL, token),
+            limiter: new FailureLimiter({ now: () => NOW }),
+          },
     local: true,
+    trustedProxies: 0,
     allowList: undefined,
     cookiePath: '/_strutvane/logs',
     now: () => NOW,
   })
   const dockerRequest = (headers: Record<string, string> = {}) =>
-    new Request('http://localhost:3000/_strutvane/logs/api/files', { headers })
+    new Request('http://0.0.0.0:3000/_strutvane/logs/api/files', {
+      headers: { host: 'localhost:3000', ...headers },
+    })
 
   test('a dev server reached through Docker/WSL/VM opens with the token, and only with it', async () => {
     // Peer 172.18.0.1: the Docker bridge gateway, not loopback.
     const peer = '172.18.0.1'
-    expect((await decideAccess(policy(TOKEN), dockerRequest(), peer, undefined)).kind).toBe(
-      'hidden',
-    )
+    expect((await decideAccess(policy(TOKEN), dockerRequest(), peer)).kind).toBe('hidden')
     expect(
-      (
-        await decideAccess(
-          policy(TOKEN),
-          dockerRequest({ authorization: `Bearer ${TOKEN}` }),
-          peer,
-          undefined,
-        )
-      ).kind,
+      (await decideAccess(policy(TOKEN), dockerRequest({ authorization: `Bearer ${TOKEN}` }), peer))
+        .kind,
     ).toBe('allow')
     expect(
       (
@@ -416,10 +455,9 @@ describe('local mode falls back to the token for non-loopback requests', () => {
           policy(TOKEN),
           dockerRequest({ authorization: 'Bearer wrong-token-value' }), // trufflehog:ignore
           peer,
-          undefined,
         )
       ).kind,
-    ).toBe('unauthenticated')
+    ).toBe('hidden')
     // Without a configured token, a non-loopback request in local mode stays hidden.
     expect(
       (
@@ -427,7 +465,6 @@ describe('local mode falls back to the token for non-loopback requests', () => {
           policy(undefined),
           dockerRequest({ authorization: `Bearer ${TOKEN}` }),
           peer,
-          undefined,
         )
       ).kind,
     ).toBe('hidden')
@@ -435,8 +472,6 @@ describe('local mode falls back to the token for non-loopback requests', () => {
     const rebinding = new Request('http://evil.test/_strutvane/logs', {
       headers: { host: 'evil.test' },
     })
-    expect((await decideAccess(policy(TOKEN), rebinding, '127.0.0.1', undefined)).kind).toBe(
-      'hidden',
-    )
+    expect((await decideAccess(policy(TOKEN), rebinding, '127.0.0.1')).kind).toBe('hidden')
   })
 })

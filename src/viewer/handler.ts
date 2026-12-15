@@ -11,14 +11,18 @@
  * | GET | `/api/records` | Search records, newest first, paged by `cursor` |
  * | GET | `/api/download?day=&format=ndjson\|csv` | Download one day (GET only, no HEAD) |
  * | GET | `/api/tail` | Live tail (Server-Sent Events; GET only, no HEAD) |
- * | GET | `/api/session` | CSRF token for state-changing calls |
+ * | GET | `/api/session` | How access was granted, and the CSRF token for state-changing calls |
  * | POST | `/api/clear` | Delete old files (never today's) |
- * | GET | `/login` | Sign-in form for token access |
+ * | GET | `/login` | Sign-in form for token access (loopback or `APP_URL` host only) |
  * | POST | `/login` | Exchange the token (form or JSON body) for a session cookie |
+ * | POST | `/logout` | End a cookie session (CSRF-checked) |
  *
- * Security: closed by default (see `access.ts`), CSRF + Origin checks on `clear`, Origin checks on
- * `login`, strict CSP with per-response nonces, `no-store` caching, validated parameters (no path
- * traversal), and an audit hook for downloads and clears.
+ * Security: closed by default (see `access.ts`); a refused request is the app's own 404 (through
+ * {@link ViewerHandler.serve}); CSRF + same-origin checks on `clear`, `logout` and `login`, where
+ * "same origin" compares the `Origin` header with the `Host` header the browser used or `APP_URL`,
+ * never with the request URL (in Docker that URL carries the bind address `0.0.0.0`, which made
+ * every browser sign-in fail in 0.1, D-10); strict CSP with per-response nonces, `no-store`
+ * caching, validated parameters (no path traversal), and an audit hook for downloads and clears.
  *
  * **Tenant isolation.** One app's log files hold every tenant's records. Whenever the actor carries
  * a `tenantId` (a customer's own user or admin), the handler narrows every read (records,
@@ -40,18 +44,29 @@ import {
   isLogBaseName,
   resolveLogPath,
 } from '@strutvane/framework/log'
+import { compareSecret } from '../token/compare.ts'
+import { DEFAULT_TOKEN_ENVIRONMENTS, tokenEnvironmentAllows } from '../token/config.ts'
+import { clearSessionCookie, isHttps, readCookies, sessionCookie } from '../token/cookie.ts'
+import { sameOrigin, signInHostAllowed } from '../token/host.ts'
+import { FailureLimiter } from '../token/limiter.ts'
+import { toolSession } from '../token/session.ts'
 import {
+  type AccessDecision,
   type AccessPolicy,
   type AuthorizeFn,
   actorTenant,
   buildAllowList,
   decideAccess,
+  GRACE_MIN_TOKEN_LENGTH,
   ipAllowed,
-  safeEqual,
-  tokenFromEnv,
+  localAdmits,
+  MIN_TOKEN_LENGTH,
+  SESSION_COOKIE,
+  TOOL,
+  type TokenPolicy,
+  trustedProxyCount,
   type ViewerAuthContext,
   type ViewerPermissions,
-  validateToken,
 } from './access.ts'
 import { csvHeader, csvRow } from './csv.ts'
 import { parseRecordQuery, QueryError, type RecordFilter, type RecordQuery } from './filters.ts'
@@ -108,8 +123,31 @@ export interface ViewerOptions {
   readonly basePath?: string
   /** Your own access rule. When set, it replaces the local/token rules. */
   readonly authorize?: AuthorizeFn
-  /** Viewer token (≥ 16 characters). Default: `LOG_VIEWER_TOKEN`. */
+  /**
+   * Viewer token. Default: `LOG_VIEWER_TOKEN`. 32 characters or more (RFC-0026 §1); 16–31 still
+   * work in 0.2 with a warning (`node strut log-viewer:token` writes a 43-character one), shorter
+   * ones are refused: given here, a `TypeError`; from the environment, ignored with a warning.
+   */
   readonly token?: string
+  /**
+   * The `APP_ENV`s in which the token opens the viewer (RFC-0026 §4.5). Default `['local']`.
+   *
+   * Grace for 0.1 apps: when this is not set and `APP_ENV` is not `local`, the token still works
+   * in 0.2 with a warning on every start; from 0.3 it does not. Set it to keep the old behaviour.
+   */
+  readonly tokenEnvironments?: readonly string[]
+  /** `APP_URL`: its host may also show the sign-in form, and its origin counts as same-origin. */
+  readonly appUrl?: string
+  /**
+   * How many proxies the app trusts (`TRUST_PROXY`). Anything but 0 closes local mode. Default:
+   * `TRUST_PROXY` from `env`.
+   */
+  readonly trustedProxies?: number
+  /**
+   * Called with configuration warnings (a short token, the environments grace). Never receives
+   * the token. The provider writes these to the framework logger.
+   */
+  readonly onWarn?: (message: string, fields?: Record<string, unknown>) => void
   /**
    * Client IPs or CIDR ranges allowed to reach the viewer (all modes), checked against the socket
    * peer, never a forwarded header. Default: no IP restriction.
@@ -190,11 +228,18 @@ export interface ViewerRequestInfo {
 /** The mounted viewer. */
 export interface ViewerHandler {
   readonly basePath: string
+  /** Can `LOG_VIEWER_TOKEN` open the viewer here (a token in force and no gate bound)? */
+  readonly tokenAccess: boolean
   /** Does this request belong to the viewer? */
   matches(request: Request): boolean
   /** Does this path (no query string) belong to the viewer? */
   matchesPath(path: string): boolean
-  /** Handle a viewer request. Never throws; failures become 500 responses. */
+  /**
+   * Handle a viewer request: `undefined` when the viewer must look absent, so the host app answers
+   * with its own 404 (byte for byte the answer for a path it doesn't have). Never throws.
+   */
+  serve(request: Request, info?: ViewerRequestInfo): Promise<Response | undefined>
+  /** {@link serve} with a plain `404 Not Found` for adapters that have no 404 of their own. */
   fetch(request: Request, info?: ViewerRequestInfo): Promise<Response>
 }
 
@@ -276,6 +321,41 @@ function fail(
 
 const notFound = (): Response =>
   respond(404, 'Not Found', { 'content-type': 'text/plain; charset=utf-8' })
+
+/** A refusal: the viewer looks absent (the app's 404 through `serve`). */
+const HIDDEN = undefined
+
+/** Pick the token: an explicit option first, then `LOG_VIEWER_TOKEN`; trimmed, empty is none. */
+function chooseToken(
+  given: string | undefined,
+  env: Env,
+  warn: (message: string, fields?: Record<string, unknown>) => void,
+): string | undefined {
+  if (given !== undefined) {
+    if (given.length < GRACE_MIN_TOKEN_LENGTH)
+      throw new TypeError(
+        `viewer token must be at least ${MIN_TOKEN_LENGTH} characters: run node strut log-viewer:token for a random one`,
+      )
+    if (given.length < MIN_TOKEN_LENGTH)
+      warn('log-viewer: the viewer token is shorter than 32 characters', {
+        hint: 'still accepted in 0.2, refused from 0.3: run node strut log-viewer:token',
+      })
+    return given
+  }
+  const fromEnv = (env['LOG_VIEWER_TOKEN'] ?? '').trim()
+  if (fromEnv === '') return undefined
+  if (fromEnv.length < GRACE_MIN_TOKEN_LENGTH) {
+    warn('log-viewer: LOG_VIEWER_TOKEN is too short and is ignored', {
+      hint: `use at least ${MIN_TOKEN_LENGTH} characters: run node strut log-viewer:token`,
+    })
+    return undefined
+  }
+  if (fromEnv.length < MIN_TOKEN_LENGTH)
+    warn('log-viewer: LOG_VIEWER_TOKEN is shorter than 32 characters', {
+      hint: 'still accepted in 0.2, refused from 0.3: run node strut log-viewer:token',
+    })
+  return fromEnv
+}
 
 /** Read a request body up to `max` bytes, or `undefined` if it is larger. */
 async function readBody(request: Request, max: number): Promise<string | undefined> {
@@ -410,13 +490,47 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
   const maxTails = options.maxTails ?? 5
   if (!Number.isInteger(maxTails) || maxTails < 0)
     throw new RangeError('maxTails must be a non-negative integer')
+  const warn = (message: string, fields?: Record<string, unknown>): void => {
+    try {
+      options.onWarn?.(message, fields)
+    } catch {
+      // A warning hook must not stop the viewer.
+    }
+  }
+  const appEnv = (readEnv(env, 'APP_ENV') ?? '').trim().toLowerCase()
+  const token = chooseToken(options.token, env, warn)
+  let tokenPolicy: TokenPolicy | undefined
+  if (token !== undefined) {
+    const listed = options.tokenEnvironments
+    if (listed !== undefined) {
+      if (tokenEnvironmentAllows(listed, appEnv)) {
+        if (appEnv === 'production')
+          warn('log-viewer: LOG_VIEWER_TOKEN opens the log viewer in production', {
+            hint: 'prefer a gate (platformGate()) and sign-in; keep the token long and rotate it',
+          })
+      } else
+        warn('log-viewer: LOG_VIEWER_TOKEN is not used in this APP_ENV', {
+          appEnv,
+          hint: 'token.environments in config/log-viewer.ts lists where it applies',
+        })
+    } else if (!tokenEnvironmentAllows(DEFAULT_TOKEN_ENVIRONMENTS, appEnv))
+      warn('log-viewer: LOG_VIEWER_TOKEN opens the viewer outside APP_ENV=local', {
+        appEnv,
+        hint: `from 0.3 it only works where token.environments lists it (default ${JSON.stringify(DEFAULT_TOKEN_ENVIRONMENTS)}); add token: { environments: ['${appEnv || 'local'}'] } to config/log-viewer.ts to keep this`,
+      })
+    if (listed === undefined || tokenEnvironmentAllows(listed, appEnv))
+      tokenPolicy = {
+        token,
+        sessions: toolSession(TOOL, token),
+        limiter: new FailureLimiter({ now }),
+      }
+  }
   const policy: AccessPolicy = {
     authorize: options.authorize,
-    token:
-      options.token === undefined
-        ? tokenFromEnv(env)
-        : validateToken(options.token, 'viewer token'),
-    local: (readEnv(env, 'APP_ENV') ?? '').trim().toLowerCase() === 'local',
+    token: tokenPolicy,
+    local: appEnv === 'local',
+    trustedProxies:
+      options.trustedProxies ?? trustedProxyCount(undefined, readEnv(env, 'TRUST_PROXY')),
     // An empty list is "no IP restriction" (see `ipAllowList`), never "deny everyone".
     allowList:
       options.ipAllowList !== undefined && options.ipAllowList.length > 0
@@ -473,45 +587,62 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     })
   }
 
-  /** Is this a cross-origin or cross-site browser request (refused on state-changing routes)? */
-  const crossOrigin = (request: Request, url: URL): string | undefined => {
-    const origin = request.headers.get('origin')
-    if (origin !== null && origin !== url.origin) return 'cross-origin request'
-    const site = request.headers.get('sec-fetch-site')
-    if (site !== null && site !== 'same-origin' && site !== 'none') return 'cross-site request'
-    return undefined
-  }
+  const subjectOf = (info: ViewerRequestInfo) => ({
+    actor: info.actor ?? null,
+    ...(info.permissions === undefined ? {} : { permissions: info.permissions }),
+  })
+
+  /** 429 for an address over the failure limit (RFC-0026 §5). */
+  const limited = (retryAfter: number): Response =>
+    fail(
+      429,
+      'rate_limited',
+      'Too many attempts',
+      `too many wrong viewer tokens from this address: try again in ${retryAfter} s`,
+      { 'retry-after': String(retryAfter) },
+    )
 
   /**
-   * `GET|POST /login`. GET shows the form when token access is possible; POST exchanges a token
-   * from the body for a session cookie. The URL is never read for a token.
+   * Can this request use the sign-in form? Only where a token can open the viewer at all: no gate
+   * bound, a token in force here, the IP allowed, and the `Host` a loopback name or `APP_URL`'s
+   * host (a scanner reaching the published port by IP, or a rebinding name, never sees it).
    */
-  const login = async (request: Request, url: URL, info: ViewerRequestInfo): Promise<Response> => {
-    const subject = {
-      actor: info.actor ?? null,
-      ...(info.permissions === undefined ? {} : { permissions: info.permissions }),
-    }
+  const signInOffered = (request: Request, info: ViewerRequestInfo): boolean =>
+    policy.authorize === undefined &&
+    policy.token !== undefined &&
+    (policy.allowList === undefined || ipAllowed(policy.allowList, info.ip)) &&
+    signInHostAllowed(request, options.appUrl)
+
+  /**
+   * `GET|POST /login`. GET shows the form; POST exchanges a token from the body for a session
+   * cookie. The URL is never read for a token. Where the form is not offered: the app's 404.
+   */
+  const login = async (
+    request: Request,
+    info: ViewerRequestInfo,
+  ): Promise<Response | undefined> => {
+    if (!signInOffered(request, info)) return HIDDEN
+    const access = policy.token
+    if (access === undefined) return HIDDEN
+    const secure = isHttps(request)
     if (request.method === 'GET' || request.method === 'HEAD') {
-      const decision = await decideAccess(policy, request, info.ip, undefined, subject)
-      if (decision.kind === 'allow') return respond(303, null, { location: basePath })
-      if (decision.kind === 'unauthenticated') return loginPage(200, false)
-      if (decision.kind === 'failed') return failed(decision.error, 'authorize')
-      // Hidden: still offer the form where only a token can open the viewer (a dev server reached
-      // through Docker, WSL or a VM), never where the app's gate or the IP list keeps it closed.
-      const offer =
-        policy.authorize === undefined &&
-        policy.token !== undefined &&
-        (policy.allowList === undefined || ipAllowed(policy.allowList, info.ip))
-      return offer ? loginPage(200, false) : notFound()
+      if (localAdmits(policy, request, info.ip)) return respond(303, null, { location: basePath })
+      const response = loginPage(200, false)
+      // A stale cookie (expired, rotated token) can't be cleared on the app's 404, so the form does.
+      const stale = readCookies(request.headers.get('cookie'), SESSION_COOKIE).some(
+        (value) => !access.sessions.verify(value, now()),
+      )
+      if (stale)
+        response.headers.append('set-cookie', clearSessionCookie(SESSION_COOKIE, basePath, secure))
+      return response
     }
     if (request.method !== 'POST')
       return fail(405, 'method_not_allowed', 'Method not allowed', undefined, {
         allow: 'GET, HEAD, POST',
       })
-    if (policy.authorize !== undefined || policy.token === undefined) return notFound()
-    if (policy.allowList && !ipAllowed(policy.allowList, info.ip)) return notFound()
-    const refused = crossOrigin(request, url)
-    if (refused !== undefined) return fail(403, 'forbidden', 'Forbidden', refused)
+    // Login CSRF: a sign-in posted from another site would put the victim in the attacker's session.
+    if (!sameOrigin(request, options.appUrl))
+      return fail(403, 'forbidden', 'Forbidden', 'cross-origin request')
     const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
     if (
       !contentType.startsWith('application/x-www-form-urlencoded') &&
@@ -527,13 +658,42 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     if (text === undefined) return fail(413, 'payload_too_large', 'Payload too large')
     const given = loginTokenFrom(contentType, text)
     if (given === undefined) return loginPage(400, true)
-    const decision = await decideAccess(policy, request, info.ip, given, subject)
-    if (decision.kind === 'login')
-      return respond(303, null, { location: basePath, 'set-cookie': decision.cookie })
-    if (decision.kind === 'allow') return respond(303, null, { location: basePath })
-    if (decision.kind === 'hidden') return notFound()
-    if (decision.kind === 'failed') return failed(decision.error, 'authorize')
-    return loginPage(401, true)
+    const wait = access.limiter.blocked(info.ip)
+    if (wait !== undefined) return limited(wait)
+    if (!compareSecret(given, access.token)) {
+      access.limiter.fail(info.ip)
+      return loginPage(401, true)
+    }
+    return respond(303, null, {
+      location: basePath,
+      'set-cookie': sessionCookie(SESSION_COOKIE, access.sessions.issue(now()), basePath, secure),
+    })
+  }
+
+  /**
+   * The CSRF token this caller must send on `clear` and `logout`: derived from its session cookie
+   * (each sign-in gets its own), `null` for a bearer client (a header a browser never adds on its
+   * own), and the per-process token for the gate and local mode.
+   */
+  const csrfFor = (decision: AccessDecision & { kind: 'allow' }): string | null => {
+    if (decision.mode !== 'token') return csrfToken
+    if (decision.session === undefined) return null
+    return policy.token?.sessions.csrf(decision.session) ?? null
+  }
+
+  /** Check `X-CSRF-Token` (and the origin) on a state-changing call; a refusal, or `undefined`. */
+  const csrfRefusal = (
+    request: Request,
+    decision: AccessDecision & { kind: 'allow' },
+  ): Response | undefined => {
+    if (!sameOrigin(request, options.appUrl))
+      return fail(403, 'forbidden', 'Forbidden', 'cross-origin request')
+    const expected = csrfFor(decision)
+    if (expected === null) return undefined
+    const given = request.headers.get('x-csrf-token')
+    if (given === null || !compareSecret(given, expected))
+      return fail(403, 'forbidden', 'Forbidden', 'missing or invalid CSRF token')
+    return undefined
   }
 
   const page = (): Response => {
@@ -697,15 +857,16 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     }
   }
 
-  const clear = async (request: Request, url: URL, caller: Caller): Promise<Response> => {
+  const clear = async (
+    request: Request,
+    decision: AccessDecision & { kind: 'allow' },
+    caller: Caller,
+  ): Promise<Response> => {
     // Files hold every tenant's records: only an unscoped (platform) caller may delete them.
     if (caller.scoped || actorTenant(caller.actor) !== undefined)
       return fail(403, 'forbidden', 'Forbidden', 'scoped viewers cannot clear logs')
-    const refused = crossOrigin(request, url)
-    if (refused !== undefined) return fail(403, 'forbidden', 'Forbidden', refused)
-    const given = request.headers.get('x-csrf-token')
-    if (given === null || !safeEqual(given, csrfToken))
-      return fail(403, 'forbidden', 'Forbidden', 'missing or invalid CSRF token')
+    const refused = csrfRefusal(request, decision)
+    if (refused !== undefined) return refused
     if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) {
       return fail(415, 'unsupported_media_type', 'Unsupported media type', 'send application/json')
     }
@@ -742,27 +903,21 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     return json(200, { deleted })
   }
 
-  const handle = async (request: Request, info: ViewerRequestInfo): Promise<Response> => {
+  const handle = async (
+    request: Request,
+    info: ViewerRequestInfo,
+  ): Promise<Response | undefined> => {
     const url = new URL(request.url)
-    if (!matchesPath(url.pathname)) return notFound()
+    if (!matchesPath(url.pathname)) return HIDDEN
     const sub = url.pathname.slice(basePath.length) || '/'
     const isPage = sub === '/'
-    if (sub === '/login') return login(request, url, info)
+    if (sub === '/login') return login(request, info)
 
     const actor = info.actor ?? null
-    const decision = await decideAccess(policy, request, info.ip, undefined, {
-      actor,
-      ...(info.permissions === undefined ? {} : { permissions: info.permissions }),
-    })
-    if (decision.kind === 'hidden') return notFound()
+    const decision = await decideAccess(policy, request, info.ip, subjectOf(info))
+    if (decision.kind === 'hidden') return HIDDEN
     if (decision.kind === 'failed') return failed(decision.error, 'authorize')
-    if (decision.kind === 'unauthenticated' && isPage && request.method === 'GET')
-      return loginPage(401, false)
-    if (decision.kind !== 'allow') {
-      return fail(401, 'unauthenticated', 'Unauthorized', 'a valid viewer token is required', {
-        'www-authenticate': 'Bearer realm="strutvane-log-viewer"',
-      })
-    }
+    if (decision.kind === 'limited') return limited(decision.retryAfter)
 
     // Tenant isolation first (from the signed-in actor, never from the client), then the app's
     // own narrowing. A scope hook that throws refuses the request (fail closed) with a reported 500.
@@ -788,20 +943,37 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
       '/api/tail',
       '/api/session',
       '/api/clear',
+      '/logout',
     ]
-    if (!known.includes(sub)) return notFound()
+    if (!known.includes(sub)) return HIDDEN
     // Streaming routes hold resources (a tail slot, file handles, an audit entry) until the body
     // is consumed; a HEAD response has no body to consume, so they accept GET only.
     const getOnly = sub === '/api/tail' || sub === '/api/download'
-    const allowed = sub === '/api/clear' ? 'POST' : getOnly ? 'GET' : 'GET, HEAD'
-    const methodOk =
-      sub === '/api/clear' ? request.method === 'POST' : getOnly ? request.method === 'GET' : isGet
+    const postOnly = sub === '/api/clear' || sub === '/logout'
+    const allowed = postOnly ? 'POST' : getOnly ? 'GET' : 'GET, HEAD'
+    const methodOk = postOnly
+      ? request.method === 'POST'
+      : getOnly
+        ? request.method === 'GET'
+        : isGet
     if (!methodOk)
       return fail(405, 'method_not_allowed', 'Method not allowed', undefined, { allow: allowed })
 
     if (isPage) return page()
-    if (sub === '/api/session') return json(200, { csrfToken })
-    if (sub === '/api/clear') return clear(request, url, caller)
+    if (sub === '/api/session')
+      return json(200, {
+        mode:
+          decision.mode === 'token' && decision.session === undefined ? 'bearer' : decision.mode,
+        csrfToken: csrfFor(decision),
+      })
+    if (sub === '/logout') {
+      const refused = csrfRefusal(request, decision)
+      if (refused !== undefined) return refused
+      return respond(204, null, {
+        'set-cookie': clearSessionCookie(SESSION_COOKIE, basePath, isHttps(request)),
+      })
+    }
+    if (sub === '/api/clear') return clear(request, decision, caller)
 
     let query: RecordQuery
     let selected: ReadonlySet<string>
@@ -821,6 +993,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
 
   return {
     basePath,
+    tokenAccess: policy.authorize === undefined && policy.token !== undefined,
     matchesPath,
     matches: (request) => {
       try {
@@ -829,9 +1002,16 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
         return false
       }
     },
-    async fetch(request, info = {}) {
+    async serve(request, info = {}) {
       try {
         return await handle(request, info)
+      } catch (error) {
+        return failed(error, 'request')
+      }
+    },
+    async fetch(request, info = {}) {
+      try {
+        return (await handle(request, info)) ?? notFound()
       } catch (error) {
         return failed(error, 'request')
       }

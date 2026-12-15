@@ -9,9 +9,9 @@ import { join } from 'node:path'
 import type { Actor } from '@strutvane/framework/contracts'
 import { formatLine, serializeRecord } from '@strutvane/framework/log'
 import { afterEach, describe, expect, test } from 'vitest'
-import { createViewerHandler, type ViewerOptions } from '../src/viewer/handler.ts'
+import type { ViewerOptions } from '../src/viewer/handler.ts'
 import { MAX_LINE_BYTES, readDayLines, readLinesForward } from '../src/viewer/store.ts'
-import { tempDir } from './helpers.ts'
+import { createViewerHandler, tempDir } from './helpers.ts'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -216,9 +216,9 @@ describe('the channel filter', () => {
 describe('problem codes (RFC-0003)', () => {
   test('every error answer carries a lowercase snake_case code', async () => {
     const d = dir()
-    const token = 'a-long-enough-viewer-token' // trufflehog:ignore
+    // A refused token is the app's 404, not a problem (RFC-0026); the 429 for too many wrong
+    // tokens is in test/token-access.test.ts.
     const local = viewer(d)
-    const prod = createViewerHandler({ dir: d, env: { APP_ENV: 'production' }, token })
     const cases: Array<[Promise<Response>, number, string]> = [
       [local.fetch(new Request(`${BASE}/api/records?limit=0`)), 400, 'invalid_query'],
       [
@@ -230,15 +230,6 @@ describe('problem codes (RFC-0003)', () => {
         local.fetch(new Request(`${BASE}/api/clear`, { method: 'POST', body: '{}' })),
         403,
         'forbidden',
-      ],
-      [
-        prod.fetch(
-          new Request('https://app.example.test/_strutvane/logs/api/files', {
-            headers: { authorization: 'Bearer wrong-but-long-enough' }, // trufflehog:ignore
-          }),
-        ),
-        401,
-        'unauthenticated',
       ],
     ]
     for (const [pending, status, code] of cases) {
@@ -277,7 +268,7 @@ describe('the gate sees the actor', () => {
     expect((await v.fetch(new Request(url), { actor: null })).status).toBe(404)
     expect((await v.fetch(new Request(url))).status).toBe(404)
     expect(seen[0]).toEqual({ actor: admin, ip: '10.0.0.1' })
-    expect(seen[2]).toEqual({ actor: null })
+    expect(seen[2]).toEqual({ actor: null, ip: '127.0.0.1' })
     const truthy = createViewerHandler({
       dir: d,
       env: { APP_ENV: 'production' },

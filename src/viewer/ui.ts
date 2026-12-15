@@ -295,7 +295,7 @@ export function renderLoginPage(options: {
 <h1>Strutvane Logs</h1>
 ${error}
 <label for="token">Viewer token (LOG_VIEWER_TOKEN)</label>
-<input id="token" name="token" type="password" autocomplete="current-password" required minlength="16">
+<input id="token" name="token" type="password" autocomplete="current-password" required minlength="16" maxlength="512">
 <button type="submit">Open the viewer</button>
 </form>
 </body>

@@ -3,6 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Batch, FileWriter, FileWriterFactory, Transport } from '@strutvane/framework/log'
 import { compareLogFiles, parseLogLine } from '@strutvane/framework/log'
+import {
+  createViewerHandler as createRawViewerHandler,
+  type ViewerHandler,
+  type ViewerOptions,
+  type ViewerRequestInfo,
+} from '../src/viewer/handler.ts'
 
 /** A fresh temp directory and its cleanup function. */
 export function tempDir(prefix = 'sv-logs-'): { dir: string; cleanup: () => void } {
@@ -145,4 +151,41 @@ export async function waitFor(
     await sleep(10)
   }
   throw new Error('waitFor: timed out')
+}
+
+/**
+ * A viewer whose requests look like a browser's on the developer's machine, as a real server
+ * delivers them: a `Host` header (a bare `new Request(url)` has none) and the loopback peer
+ * `127.0.0.1` unless the test passes its own `ip`. Local mode refuses a missing `Host` and an
+ * unknown peer since RFC-0026, so tests that are about something else start from here; tests about
+ * those refusals use `createRawViewerHandler`.
+ */
+export function withBrowserDefaults(handler: ViewerHandler): ViewerHandler {
+  const shaped = (request: Request): Request => {
+    try {
+      if (request.headers.has('host')) return request
+      const headers = new Headers(request.headers)
+      headers.set('host', new URL(request.url).host)
+      return new Request(request, { headers })
+    } catch {
+      return request // a deliberately broken request (a test of the 500 path) goes in as it is
+    }
+  }
+  const info = (given: ViewerRequestInfo = {}): ViewerRequestInfo =>
+    'ip' in given ? given : { ip: '127.0.0.1', ...given }
+  return {
+    basePath: handler.basePath,
+    tokenAccess: handler.tokenAccess,
+    matches: (request) => handler.matches(request),
+    matchesPath: (path) => handler.matchesPath(path),
+    serve: (request, given) => handler.serve(shaped(request), info(given)),
+    fetch: (request, given) => handler.fetch(shaped(request), info(given)),
+  }
+}
+
+export { createRawViewerHandler }
+
+/** `createViewerHandler` with {@link withBrowserDefaults}. */
+export function createViewerHandler(options?: ViewerOptions): ViewerHandler {
+  return withBrowserDefaults(createRawViewerHandler(options))
 }

@@ -149,8 +149,28 @@ describe('the installer (through the framework devkit)', () => {
     expect(read(root, INSTALL_PATHS.providers)).toContain(`[AppServiceProvider, ${PROVIDER_LOCAL}]`)
     for (const file of ['.env', '.env.example'])
       for (const key of ENV_KEYS) expect(read(root, file)).toContain(`${key}=`)
-    // The token stays empty: token access is off until the developer sets one.
-    expect(read(root, '.env')).toMatch(/^LOG_VIEWER_TOKEN=$/m)
+    // RFC-0026: a generated token in .env only, never in .env.example, never printed.
+    const token = /^LOG_VIEWER_TOKEN=(.*)$/m.exec(read(root, '.env'))?.[1] ?? ''
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(read(root, '.env.example')).toMatch(/^LOG_VIEWER_TOKEN=$/m)
+    const said = result.messages.map((message) => message.message).join('\n')
+    expect(said).not.toContain(token)
+    expect(said).toContain('/_strutvane/logs/login')
+    expect(result.diff).not.toContain(token)
+    // Never replaced by a second run (an existing value, even empty, is the developer's).
+    await runInstaller(installer, { projectRoot: root })
+    expect(/^LOG_VIEWER_TOKEN=(.*)$/m.exec(read(root, '.env'))?.[1]).toBe(token)
+  })
+
+  test('Docker mode: says local mode will not open from the browser and points to the token', async () => {
+    const root = project()
+    mkdirSync(join(root, 'docker'), { recursive: true })
+    writeFileSync(join(root, 'docker', 'compose.yaml'), 'services: {}\n')
+    const result = await runInstaller(installer, { projectRoot: root })
+    const note = result.messages.find((message) => message.message.includes('runs in Docker'))
+    expect(note?.message).toContain('LOG_VIEWER_TOKEN at /_strutvane/logs/login')
+    const plain = await runInstaller(installer, { projectRoot: project() })
+    expect(plain.messages.some((message) => message.message.includes('runs in Docker'))).toBe(false)
   })
 
   test('is idempotent (the installer protocol)', async () => {

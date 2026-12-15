@@ -23,12 +23,8 @@ import {
   platformGate,
   type ViewerPermissions,
 } from '../src/viewer/access.ts'
-import {
-  createViewerHandler,
-  type ViewerAuditEvent,
-  type ViewerOptions,
-} from '../src/viewer/handler.ts'
-import { sleep, tempDir } from './helpers.ts'
+import type { ViewerAuditEvent, ViewerOptions } from '../src/viewer/handler.ts'
+import { createViewerHandler, sleep, tempDir } from './helpers.ts'
 
 const NOW = Date.parse('2026-11-14T12:00:00.000Z')
 const BASE = 'https://app.example.test/_strutvane/logs'
@@ -537,6 +533,7 @@ describe('scopeRecords gets the actor and the ip, and audits name the caller', (
         deleted: ['strutvane-2026-11-13.log'],
         mode: 'authorize',
         scoped: false,
+        ip: '127.0.0.1',
         actorId: 'p1',
       },
     ])

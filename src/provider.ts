@@ -17,8 +17,9 @@
  *   record, unless the app sets its own `onAudit`.
  *
  * **Access is closed by default** (see `viewer/access.ts`): open on loopback while
- * `APP_ENV=local`, otherwise only with `LOG_VIEWER_TOKEN` or the gate the app grants, and a 404 for
- * everyone else, so the viewer's existence isn't revealed. The gate is bound in the app's own
+ * `APP_ENV=local`, otherwise only with `LOG_VIEWER_TOKEN` (RFC-0026: in the `APP_ENV`s that
+ * `token.environments` lists, default `['local']`) or the gate the app grants, and the app's own
+ * 404 for everyone else, so the viewer's existence isn't revealed. The gate is bound in the app's own
  * service provider; {@link platformGate} admits platform operators only (never a tenant's admin):
  *
  * ```ts
@@ -30,7 +31,9 @@
  * clear files (see `viewer/handler.ts`).
  *
  * Settings come from `config/log-viewer.ts` (key `logViewer` in `config/index.ts`; the installer
- * writes both): `enabled`, `path`, `token` and `ipAllowList`. Code-only rules (`authorize`,
+ * writes both): `enabled`, `path`, `token` (`{ environments }`; the value itself stays in `.env`)
+ * and `ipAllowList`. Secrets are read through `app.env()` (process environment over `.env`),
+ * never through the config tree, which `config:cache` writes to disk. Code-only rules (`authorize`,
  * `scopeRecords`, `onAudit`) come from the gate token or {@link createLogViewerProvider}'s options,
  * because a config file may be cached as JSON (`config:cache`), which can't hold functions.
  *
@@ -39,7 +42,9 @@
  *   `LOG_VIEWER_TOKEN`).
  * - **An invalid setting** (a `path` with odd characters, a short token, a bad IP range): the boot
  *   fails naming the setting, because a typo must never silently open (or close) the viewer.
- * - **A gate that throws:** the request gets a 404 (fail closed).
+ * - **A gate that throws:** the request is refused with a reported 500 (fail closed).
+ * - **Docker mode** (`STRUTVANE_IN_CONTAINER=1`): local mode can't open from the browser (the
+ *   request comes from Docker's gateway address); the boot says where to sign in with the token.
  *
  * @module
  */
@@ -59,6 +64,8 @@ import {
   token,
 } from '@strutvane/framework/core'
 import { type Env, LogManagerToken } from '@strutvane/framework/log'
+import { readTokenConfig, type ToolTokenConfig } from './token/config.ts'
+import { trustedProxyCount } from './viewer/access.ts'
 import {
   createViewerHandler,
   type ViewerAuditEvent,
@@ -103,8 +110,11 @@ export interface LogViewerConfig {
   readonly enabled?: boolean
   /** URL prefix. Default: `/_strutvane/logs`. */
   readonly path?: string
-  /** Viewer token (at least 16 characters). Default: `LOG_VIEWER_TOKEN`. */
-  readonly token?: string
+  /**
+   * Where `LOG_VIEWER_TOKEN` applies: `{ environments: ['local'] }` (RFC-0026). Keep the value in
+   * `.env`; `value` (or the 0.1 form, a plain string) is still read, at least 32 characters.
+   */
+  readonly token?: ToolTokenConfig
   /** Client IPs or CIDR ranges allowed to reach the viewer. Default: no IP restriction. */
   readonly ipAllowList?: readonly string[]
 }
@@ -113,9 +123,18 @@ export interface LogViewerConfig {
 export interface LogViewerProviderOptions {
   /** Access rules; each one set here overrides the same rule bound with {@link LogViewerGateToken}. */
   readonly viewer?: ViewerAccessOptions
-  /** Environment to read (`APP_ENV`, `LOG_PATH`, `LOG_VIEWER_TOKEN`). Default: `process.env`. */
+  /**
+   * Environment to read (`APP_ENV`, `APP_URL`, `LOG_PATH`, `LOG_VIEWER_TOKEN`, `TRUST_PROXY`).
+   * Default: the app's own (`app.env()`: the process environment over `.env`).
+   */
   readonly env?: Env
 }
+
+/** The variables the viewer reads, taken from the app so `.env` counts (D-10). */
+const ENV_KEYS = ['APP_ENV', 'APP_URL', 'LOG_PATH', 'LOG_VIEWER_TOKEN', 'TRUST_PROXY'] as const
+
+/** `STRUTVANE_IN_CONTAINER=1`: set by the generated `docker/compose.yaml`. */
+const IN_CONTAINER_ENV = 'STRUTVANE_IN_CONTAINER'
 
 /** The config key the installer registers `config/log-viewer.ts` under. */
 export const CONFIG_KEY = 'logViewer'
@@ -140,7 +159,7 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
     boot(app) {
       const cfg = readConfig(app)
       if (cfg.enabled === false) return
-      const env = options.env ?? process.env
+      const env: Env = options.env ?? appEnvOf(app)
       const manager = app.container.has(LogManagerToken) ? app.make(LogManagerToken) : undefined
       const gate = app.container.has(LogViewerGateToken) ? app.make(LogViewerGateToken) : {}
       const access: ViewerAccessOptions = {
@@ -158,41 +177,139 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
       const onError =
         access.onError ??
         (app.container.has(LoggerToken) ? errorsToLogger(app.make(LoggerToken)) : undefined)
+      const logger = app.container.has(LoggerToken)
+        ? app.make(LoggerToken).child({ module: 'log-viewer' })
+        : undefined
+      const appUrl = readAppUrl(app, env)
+      const tokenValue = cfg.token?.value
       const viewer = createViewerHandler({
         ...(files === undefined
           ? {}
           : { dir: files.dir, bases: files.bases, channels: files.channels }),
         ...(cfg.path === undefined ? {} : { basePath: cfg.path }),
-        ...(cfg.token === undefined || cfg.token === '' ? {} : { token: cfg.token }),
+        ...(tokenValue === undefined || tokenValue === '' ? {} : { token: tokenValue }),
+        ...(cfg.token?.environments === undefined
+          ? {}
+          : { tokenEnvironments: cfg.token.environments }),
+        ...(appUrl === undefined ? {} : { appUrl }),
+        trustedProxies: trustedProxyCount(appConfig(app, 'app.trustProxy'), env['TRUST_PROXY']),
         env: appEnv === undefined ? env : { ...env, APP_ENV: appEnv },
         ...access,
         ...(onAudit === undefined ? {} : { onAudit }),
         ...(onError === undefined ? {} : { onError }),
+        ...(logger === undefined
+          ? {}
+          : {
+              onWarn: (message: string, fields?: Record<string, unknown>) =>
+                logger.warn(message, fields),
+            }),
       })
+      if (logger !== undefined) explainDockerAccess(app, viewer, logger, appUrl, env)
       app.make(HooksToken).on(
         HTTP_HOOKS.request,
         async (payload, control) => {
           const p = payload as HttpRequestHookPayload
           if (!viewer.matches(p.request)) return undefined
-          control.stop()
           // Resolved per request, so a PermissionProvider bound late (or rebound in tests) is used.
           const permissions = app.container.has(PermissionProviderToken)
             ? app.make(PermissionProviderToken)
             : undefined
-          const answered: HttpRequestHookPayload = {
-            ...p,
-            response: await viewer.fetch(p.request, {
-              actor: p.actor,
-              ...(p.clientAddress === undefined ? {} : { ip: p.clientAddress }),
-              ...(permissions === undefined ? {} : { permissions }),
-            }),
-          }
+          const response = await viewer.serve(p.request, {
+            actor: p.actor,
+            ...(p.clientAddress === undefined ? {} : { ip: p.clientAddress }),
+            ...(permissions === undefined ? {} : { permissions }),
+          })
+          // Refused: let the request through to the app, whose own 404 answers it (RFC-0026 §4),
+          // so a refusal can't be told from a path the app doesn't have.
+          if (response === undefined) return undefined
+          control.stop()
+          const answered: HttpRequestHookPayload = { ...p, response }
           return answered
         },
         { name: HOOK_NAME, after: ['auth.identity'] },
       )
     },
   })
+}
+
+/**
+ * Read one variable the way the app does: `app.env()` on the framework's application (the process
+ * environment over `.env`), the process environment on anything older. The provider is typed
+ * against the core contract, which doesn't declare `env()`, so it is looked up, not assumed.
+ */
+function appEnvValue(app: Application, name: string): string | undefined {
+  const read: unknown = Reflect.get(app, 'env')
+  if (typeof read === 'function') {
+    const value: unknown = Reflect.apply(read, app, [name])
+    return typeof value === 'string' ? value : undefined
+  }
+  return process.env[name]
+}
+
+/** One resolved config value (`app.url`, `app.trustProxy`), or `undefined`. */
+function appConfig(app: Application, key: string): unknown {
+  const repository: unknown = Reflect.get(app, 'configRepository')
+  if (typeof repository !== 'object' || repository === null) return undefined
+  const has: unknown = Reflect.get(repository, 'has')
+  const get: unknown = Reflect.get(repository, 'get')
+  if (typeof has !== 'function' || typeof get !== 'function') return undefined
+  return Reflect.apply(has, repository, [key]) === true
+    ? Reflect.apply(get, repository, [key])
+    : undefined
+}
+
+/** The viewer's variables, read through `app.env()` (the process environment over `.env`). */
+function appEnvOf(app: Application): Env {
+  const env: Record<string, string> = {}
+  for (const key of ENV_KEYS) {
+    const value = appEnvValue(app, key)
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
+
+/** `APP_URL` (config `app.url` first): its host may show the sign-in form. */
+function readAppUrl(app: Application, env: Env): string | undefined {
+  const configured: unknown = appConfig(app, 'app.url') ?? env['APP_URL']
+  return typeof configured === 'string' && configured.trim() !== '' ? configured.trim() : undefined
+}
+
+/**
+ * In Docker mode (the generated `docker/compose.yaml` sets `STRUTVANE_IN_CONTAINER=1`), say once
+ * at boot how to get in, so the 404 isn't a mystery (RFC-0026 §7). Local mode stays closed there
+ * on purpose: a published port reaches the app from Docker's gateway address, which can't tell the
+ * developer's browser from any other client once the port is published beyond 127.0.0.1. Never
+ * prints the token.
+ */
+function explainDockerAccess(
+  app: Application,
+  viewer: { readonly basePath: string; readonly tokenAccess: boolean },
+  logger: Logger,
+  appUrl: string | undefined,
+  env: Env,
+): void {
+  if ((env['APP_ENV'] ?? '').trim().toLowerCase() !== 'local') return
+  if (appEnvValue(app, IN_CONTAINER_ENV)?.trim() !== '1') return
+  if (app.container.has(LogViewerGateToken)) return
+  if (viewer.tokenAccess) {
+    const origin =
+      appUrl !== undefined && URL.canParse(appUrl)
+        ? new URL(appUrl).origin
+        : 'http://localhost:<port>'
+    logger.info(
+      `log-viewer: open ${origin}${viewer.basePath}/login and paste LOG_VIEWER_TOKEN from .env`,
+      {
+        hint: 'Scripts send it as "Authorization: Bearer <token>". node strut log-viewer:token makes a new one.',
+      },
+    )
+    return
+  }
+  logger.warn(
+    'log-viewer: local mode does not open from your browser while the app runs in Docker',
+    {
+      hint: `Docker delivers requests to a published port from its gateway address, not loopback. Set LOG_VIEWER_TOKEN (node strut log-viewer:token writes one to .env) and sign in at ${viewer.basePath}/login, or bind a gate: app.container.value(LogViewerGateToken, { authorize: platformGate() }).`,
+    },
+  )
 }
 
 /** What the provider needs from the resolved `config/logging`. */
@@ -247,8 +364,9 @@ export function readConfig(app: Pick<Application, 'settings'>): LogViewerConfig 
     throw new TypeError('config/log-viewer.ts: enabled must be true or false')
   if (path !== undefined && typeof path !== 'string')
     throw new TypeError('config/log-viewer.ts: path must be a URL path like /_strutvane/logs')
-  if (tokenValue !== undefined && tokenValue !== null && typeof tokenValue !== 'string')
-    throw new TypeError('config/log-viewer.ts: token must be a string (LOG_VIEWER_TOKEN)')
+  const tokenConfig = readTokenConfig(tokenValue, (setting, expected) => {
+    throw new TypeError(`config/log-viewer.ts: ${setting} must be ${expected}`)
+  })
   if (
     ipAllowList !== undefined &&
     (!Array.isArray(ipAllowList) || ipAllowList.some((entry) => typeof entry !== 'string'))
@@ -257,7 +375,9 @@ export function readConfig(app: Pick<Application, 'settings'>): LogViewerConfig 
   return {
     ...(enabled === undefined ? {} : { enabled }),
     ...(path === undefined ? {} : { path }),
-    ...(typeof tokenValue === 'string' ? { token: tokenValue } : {}),
+    ...(tokenConfig.value === undefined && tokenConfig.environments === undefined
+      ? {}
+      : { token: tokenConfig }),
     ...(ipAllowList === undefined ? {} : { ipAllowList: ipAllowList as readonly string[] }),
   }
 }
