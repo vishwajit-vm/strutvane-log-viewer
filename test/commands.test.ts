@@ -24,6 +24,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
 })
 
+const COMMAND = 'log-viewer:token'
 const OLD = randomBytes(32).toString('base64url')
 
 function project(): string {
@@ -111,6 +112,14 @@ describe('node strut log-viewer:token', () => {
     expect(ran.code).toBe(0)
     const fresh = tokenIn(root) ?? 'missing'
     expect(ran.stdout.split(fresh)).toHaveLength(2)
+  })
+
+  it('warns when the shell environment also sets the key (it wins over .env)', async () => {
+    const root = project()
+    const ran = await cli(root, [COMMAND], { env: { [TOKEN_ENV_KEY]: OLD } })
+    expect(ran.code).toBe(0)
+    expect(ran.stdout + ran.stderr).toContain("also set in this shell's environment")
+    expect(ran.stdout + ran.stderr).not.toContain(OLD)
   })
 
   it('adds the key when .env has none', async () => {

@@ -16,7 +16,13 @@ import {
 } from '../src/token/config.ts'
 import { clearSessionCookie, isHttps, readCookies, sessionCookie } from '../src/token/cookie.ts'
 import { hostName, sameOrigin, signInHostAllowed } from '../src/token/host.ts'
-import { FAILURE_WINDOW_MS, FailureLimiter, MAX_FAILURES } from '../src/token/limiter.ts'
+import {
+  FAILURE_WINDOW_MS,
+  FailureLimiter,
+  limiterKey,
+  MAX_FAILURES,
+  MAX_GLOBAL_FAILURES,
+} from '../src/token/limiter.ts'
 import { SESSION_TTL_MS, toolSession } from '../src/token/session.ts'
 
 const TOKEN = randomBytes(32).toString('base64url')
@@ -276,5 +282,44 @@ describe('token setting', () => {
     expect(DEFAULT_TOKEN_ENVIRONMENTS).toEqual(['local'])
     expect(tokenEnvironmentAllows(['local'], ' LOCAL ')).toBe(true)
     expect(tokenEnvironmentAllows(['local'], 'staging')).toBe(false)
+  })
+})
+
+describe('limiterKey and the global ceiling', () => {
+  it('counts IPv6 per /64 and IPv4-mapped as IPv4', () => {
+    expect(limiterKey('10.0.0.1')).toBe('10.0.0.1')
+    expect(limiterKey('::ffff:10.0.0.1')).toBe('10.0.0.1')
+    expect(limiterKey('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:2::/64')
+    expect(limiterKey('2001:DB8:1:2:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64')
+    expect(limiterKey('::1')).toBe('0:0:0:0::/64')
+    expect(limiterKey('fe80::1')).toBe('fe80:0:0:0::/64')
+    for (const bad of [undefined, '', 'garbage', '1.2.3', 'x'.repeat(80), '1::2::3'])
+      expect(limiterKey(bad), String(bad)).toBe('')
+  })
+
+  it('rotating addresses inside one /64 shares one bucket', () => {
+    const limiter = new FailureLimiter({ now: () => NOW, max: 3 })
+    for (let i = 1; i <= 3; i++) limiter.fail(`2001:db8:1:2::${i.toString(16)}`)
+    expect(limiter.blocked('2001:db8:1:2::ffff')).toBeDefined()
+    expect(limiter.blocked('2001:db8:1:3::1')).toBeUndefined()
+  })
+
+  it(`after ${MAX_GLOBAL_FAILURES} failures a window across all addresses, every new presentation waits`, () => {
+    let now = NOW
+    const limiter = new FailureLimiter({ now: () => now })
+    for (let i = 0; i < MAX_GLOBAL_FAILURES; i++)
+      limiter.fail(`10.0.${Math.floor(i / 250)}.${i % 250}`)
+    expect(limiter.blocked('192.0.2.1')).toBe(60)
+    now += FAILURE_WINDOW_MS
+    expect(limiter.blocked('192.0.2.1')).toBeUndefined()
+  })
+})
+
+describe('isHttps', () => {
+  it('is true for an https request or an https APP_URL (behind a TLS proxy)', () => {
+    expect(isHttps(new Request('https://shop.test/'))).toBe(true)
+    expect(isHttps(new Request('http://0.0.0.0:3000/'), 'https://shop.test')).toBe(true)
+    expect(isHttps(new Request('http://0.0.0.0:3000/'), 'http://localhost:3000')).toBe(false)
+    expect(isHttps(new Request('http://0.0.0.0:3000/'), 'not a url')).toBe(false)
   })
 })

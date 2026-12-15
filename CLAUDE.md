@@ -27,7 +27,8 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 |---|---|
 | `src/index.ts` | Root entry: the viewer handler and read API |
 | `src/viewer/handler.ts` | Routes, problem codes, channel filter, CSRF, CSP, tail slots, tenant isolation (an actor with a `tenantId` sees only its tenant and never clears), audit events |
-| `src/viewer/access.ts` | Who may open it: IP allow-list (empty = no restriction) → `authorize(request, { actor, ip, permissions })` (`platformGate()`: platform actors with `system.logs`) → local loopback → `LOG_VIEWER_TOKEN` (header or `POST /login`, never the URL) → 404 |
+| `src/viewer/access.ts` | Who may open it (RFC-0026 §4): cross-site → IP allow-list (empty = no restriction) → `authorize(request, { actor, ip, permissions })` (the only rule when set; `platformGate()`: platform actors with `system.logs`) → local mode (known loopback peer, loopback Host and URL, no forwarding headers, TRUST_PROXY 0) → `LOG_VIEWER_TOKEN` in `token.environments` (bearer or the session cookie, never the URL; failure limiter) → the app's 404 |
+| `src/token/*`, `src/commands.ts` | RFC-0026 helpers, identical to the inspector's copies, and `node strut log-viewer:token` |
 | `src/viewer/store.ts` | Reading files: pages newest first merged by time (backwards, bounded), days oldest first merged by time (`readLinesForward`, bounded), cursors, re-sanitising |
 | `src/viewer/filters.ts`, `csv.ts`, `tail.ts`, `ui.ts` | Query parsing, formula-safe CSV, SSE tail, the HTML page |
 | `src/provider.ts` | The framework 0.2 provider: `http.onRequest` after `auth.identity`, `LogManagerToken`, `config('logViewer')`, `LogViewerGateToken` |
@@ -47,7 +48,9 @@ It is an **add-on**: it depends only on the published `@strutvane/framework` (pe
 - `src/react/` must stay browser-safe: type-only imports from the server side, nothing from `@strutvane/framework/log` at runtime.
 - The framework's devkit `config.registerProvider` edits `strutvane.config.ts`, but v2 apps list providers in `bootstrap/providers.ts`; the installer patches that file itself (`src/install/patch.ts`) and uses the devkit only for older apps.
 - Config files may be cached as JSON (`config:cache`): functions (the gate) come from `LogViewerGateToken`, never from `config/log-viewer.ts`.
-- The viewer's CSRF token is per handler instance. Behind several processes, use sticky sessions for the viewer, or clear from one instance.
+- Refusals are `undefined` from `serve()` (the app's own 404); `fetch()` adds a plain 404 for standalone adapters.
+- Local mode needs a `Host` header and a known peer: tests go through `test/helpers.ts` `createViewerHandler`, which adds both.
+- The viewer's CSRF token is per handler instance for gate and local mode; token sessions derive theirs from the cookie. Behind several processes, use sticky sessions for the viewer, or clear from one instance.
 - Readers always pass the channels' base names to `listLogFiles`: `*.log` names are generic, and a log directory may be shared.
 - Precedence: the hub's `docs/00-executive-summary.md` and accepted ADRs win over this file.
 

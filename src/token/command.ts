@@ -65,8 +65,14 @@ export function tokenCommand(options: TokenCommandOptions): AnyCommand {
       }
       ctx.out.success(`A new ${options.key} was written to .env.`)
       ctx.out.info(
-        `Restart the server (npm run dev restarts on .env changes). Every session and script using the old token is now signed out. Sign in again at ${options.signIn}.`,
+        `Every session and script using the old token is signed out once the server restarts (npm run dev restarts on .env changes). Sign in again at ${options.signIn}.`,
       )
+      // The process environment wins over .env (app.env()): a value set in the shell, a compose
+      // `environment:` block or CI keeps the old token in force.
+      if ((ctx.services.env[options.key] ?? '') !== '')
+        ctx.out.warn(
+          `${options.key} is also set in this shell's environment, which wins over .env: the server keeps whatever value its own environment has. Unset it there (or in docker/compose.yaml's environment:, or CI) for the new token to take effect.`,
+        )
       if (show) {
         const value = await readEnvValue(root, options.key)
         if (value !== undefined) ctx.out.line(value)

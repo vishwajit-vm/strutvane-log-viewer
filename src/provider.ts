@@ -182,6 +182,10 @@ export function createLogViewerProvider(options: LogViewerProviderOptions = {}):
         : undefined
       const appUrl = readAppUrl(app, env)
       const tokenValue = cfg.token?.value
+      if (tokenValue !== undefined && tokenValue !== '' && tokenValue !== env['LOG_VIEWER_TOKEN'])
+        logger?.warn('log-viewer: the token is written in config/log-viewer.ts (token.value)', {
+          hint: 'node strut config:cache writes the config tree to disk. Keep it in .env as LOG_VIEWER_TOKEN and use token: { environments: [...] }.',
+        })
       const viewer = createViewerHandler({
         ...(files === undefined
           ? {}

@@ -1,5 +1,16 @@
 # NEXT: log-viewer v2 (`v2/log-viewer`)
 
+## `feat/access-token` (2026-12-15, agent for the account A coordinator): 0.2.0, RFC-0026 + D-10, PR open, not merged
+
+Depends on RFC-0026 acceptance (hub PR #60, draft); defaults are provisional.
+- **D-10 root cause:** `crossOrigin()` compared `Origin` with `new URL(request.url).origin`, which in Docker is `http://0.0.0.0:<port>` (the framework builds the URL from the bind address), so every browser `POST /login` got 403. Now `sameOrigin()` compares with the `Host` header or `APP_URL`. Regression tests: `test/provider.test.ts` (through the real hook) and `test/token-access.test.ts`.
+- **Done:** shared `src/token/*` (same files as the inspector's), `src/viewer/access.ts` rewritten (decision order of RFC-0026 §4, local mode aligned with the inspector: unknown peer, missing Host, forwarding headers, TRUST_PROXY close it), handler `serve()` (undefined = app's 404), `/logout`, `/api/session` `{mode, csrfToken}`, session-derived CSRF, failure limiter 429, provider via `app.env()`, Docker boot line, installer `secret: true`, new config template, `log-viewer:token` command, README, changeset (minor).
+- **Grace (0.2 only, warns):** 16–31 character tokens; token outside local without `token.environments`.
+- **Tests changed:** existing viewer tests go through `test/helpers.ts` `createViewerHandler` (adds `Host` and the loopback peer, as a real server delivers); 401 expectations became the app's 404.
+- **Security review (2026-12-15, security-reviewer agent):** no critical/high. Fixed before the PR: no environments grace in production (a generated or rotated token in a copied `.env` must not open every tenant's logs), `Secure` also when `APP_URL` is https, limiter keys IPv6 by /64 plus a global ceiling, `GET /login` refuses cross-site navigations, client-address docs corrected (with `TRUST_PROXY` it comes from the proxies' headers), the rotation command's wording and shell-environment warning, `autocomplete="off"` on the token field, a warning for a token written in `config/log-viewer.ts`. RFC wording to amend: see the inspector's NEXT.md (same points).
+- **How to verify:** `npm ci`, `npm run ci`; Docker proof in `packages/_work/_acceptance/ACCEPTANCE-2026-12-15-tokens.md`.
+
+
 ## 2026-12-13: 0.1.1 acceptance fix (`fix/acceptance-1213`)
 
 - N-04 / D-10: the installer's `ipAllowList: []` hid the viewer everywhere (local, token, gate). Rule

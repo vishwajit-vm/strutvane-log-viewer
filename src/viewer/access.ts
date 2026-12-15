@@ -91,7 +91,7 @@ export interface ViewerAuthContext {
    * (`@strutvane/auth`); `null` when nobody is signed in or no identity provider runs.
    */
   readonly actor: Actor | null
-  /** The socket peer address, when the server knows it (never a forwarded header). */
+  /** The client address (see `ViewerRequestInfo.ip`), when the server knows it. */
   readonly ip?: string
   /**
    * The app's PermissionProvider, when one is bound (the provider passes the framework's

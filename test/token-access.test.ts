@@ -170,6 +170,9 @@ describe('the sign-in form and the session cookie', () => {
       )
     const noHost = new Request(`${ORIGIN}${BASE}/login`)
     expect(await viewer.serve(noHost, DOCKER)).toBeUndefined()
+    // A cross-site navigation never learns the viewer exists.
+    const crossSite = request('/login', { headers: { 'sec-fetch-site': 'cross-site' } })
+    expect(await viewer.serve(crossSite, DOCKER)).toBeUndefined()
   })
 
   it('D-10: a browser POST /login through Docker signs in (Origin vs Host, not vs the URL)', async () => {
@@ -204,6 +207,10 @@ describe('the sign-in form and the session cookie', () => {
       DOCKER,
     )
     expect(https.headers.get('set-cookie')).toMatch(/; Secure$/)
+    // Behind a TLS proxy the URL says http (the bind address); APP_URL says https.
+    const proxied = fixture({ token, appUrl: 'https://localhost:3000' })
+    const behindTls = await signIn(proxied.viewer, token)
+    expect(behindTls.response.headers.get('set-cookie')).toMatch(/; Secure$/)
     const wrong = await signIn(viewer, newToken())
     expect(wrong.response.status).toBe(401)
     expect(wrong.response.headers.get('set-cookie')).toBeNull()
@@ -226,7 +233,9 @@ describe('the sign-in form and the session cookie', () => {
         }),
         DOCKER,
       )
-      expect(response.status, JSON.stringify(headers)).toBe(403)
+      // Cross-site never sees the form at all (the app's 404); other origins get a 403.
+      const crossSite = headers['sec-fetch-site'] === 'cross-site'
+      expect(response.status, JSON.stringify(headers)).toBe(crossSite ? 404 : 403)
       expect(response.headers.get('set-cookie')).toBeNull()
     }
   })
@@ -419,12 +428,22 @@ describe('where the token applies (RFC-0026 §1, §4)', () => {
 
   it('grace for 0.1 apps: no environments set outside local still works, with a warning', async () => {
     const token = newToken()
-    const prod = fixture({ token, env: { APP_ENV: 'production' } })
-    expect((await prod.viewer.fetch(request('/api/files', bearer(token)), DOCKER)).status).toBe(200)
-    const warned = prod.warnings.join('\n')
+    const staging = fixture({ token, env: { APP_ENV: 'staging' } })
+    expect((await staging.viewer.fetch(request('/api/files', bearer(token)), DOCKER)).status).toBe(
+      200,
+    )
+    const warned = staging.warnings.join('\n')
     expect(warned).toContain('outside APP_ENV=local')
-    expect(warned).toContain("token: { environments: ['production'] }")
+    expect(warned).toContain("token: { environments: ['staging'] }")
     expect(warned).not.toContain(token)
+  })
+
+  it('no grace in production: without token.environments the token is ignored there', async () => {
+    const token = newToken()
+    const prod = fixture({ token, env: { APP_ENV: 'production' } })
+    expect(await prod.viewer.serve(request('/api/files', bearer(token)), DOCKER)).toBeUndefined()
+    expect(prod.viewer.tokenAccess).toBe(false)
+    expect(prod.warnings.join('\n')).toContain('not used in production unless token.environments')
   })
 
   it('production listed explicitly: works, with a warning', async () => {

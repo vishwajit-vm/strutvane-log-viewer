@@ -70,15 +70,16 @@ export function clearSessionCookie(name: string, path: string, secure: boolean):
 }
 
 /**
- * Did this request arrive over https (then the cookie gets `Secure`)?
+ * Should the session cookie get `Secure`? Yes when the request URL is https **or** `APP_URL` is:
+ * the framework builds the request URL from its bind address, so behind a TLS-terminating proxy
+ * the URL says `http:` while browsers reach the app over https.
  *
  * @example
  * isHttps(new Request('https://shop.test/')) // true
+ * isHttps(new Request('http://0.0.0.0:3000/'), 'https://shop.test') // true
  */
-export function isHttps(request: Request): boolean {
-  try {
-    return new URL(request.url).protocol === 'https:'
-  } catch {
-    return false
-  }
+export function isHttps(request: Request, appUrl?: string): boolean {
+  const https = (value: string): boolean =>
+    URL.canParse(value) && new URL(value).protocol === 'https:'
+  return https(request.url) || (appUrl !== undefined && https(appUrl))
 }

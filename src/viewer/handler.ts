@@ -59,6 +59,7 @@ import {
   decideAccess,
   GRACE_MIN_TOKEN_LENGTH,
   ipAllowed,
+  isCrossSite,
   localAdmits,
   MIN_TOKEN_LENGTH,
   SESSION_COOKIE,
@@ -149,8 +150,8 @@ export interface ViewerOptions {
    */
   readonly onWarn?: (message: string, fields?: Record<string, unknown>) => void
   /**
-   * Client IPs or CIDR ranges allowed to reach the viewer (all modes), checked against the socket
-   * peer, never a forwarded header. Default: no IP restriction.
+   * Client IPs or CIDR ranges allowed to reach the viewer (all modes), checked against
+   * {@link ViewerRequestInfo.ip}. Default: no IP restriction.
    *
    * An **empty list means no IP restriction** (the same as leaving it out), not "nobody": the
    * installer writes `ipAllowList: []` as a placeholder, and the viewer must still open in local
@@ -211,8 +212,11 @@ export interface ViewerOptions {
 /** Facts a `Request` can't carry. */
 export interface ViewerRequestInfo {
   /**
-   * Client IP from the socket (never from forgeable headers), used by `ipAllowList` and, in local
-   * mode, required to be a loopback address when given.
+   * The client address, used by `ipAllowList`, the failure limit and local mode (which requires a
+   * loopback address and refuses when it is missing). Standalone adapters pass the socket peer;
+   * the provider passes the framework's client address, which is the socket peer unless the app
+   * trusts proxies (`TRUST_PROXY`), when it comes from their forwarding headers (and local mode is
+   * closed). Set `TRUST_PROXY` only behind proxies you run.
    */
   readonly ip?: string
   /**
@@ -513,12 +517,22 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
           appEnv,
           hint: 'token.environments in config/log-viewer.ts lists where it applies',
         })
-    } else if (!tokenEnvironmentAllows(DEFAULT_TOKEN_ENVIRONMENTS, appEnv))
+    } else if (appEnv === 'production')
+      // No grace in production: a token generated or rotated into a copied .env must not open
+      // every tenant's logs there just because the 0.1 config lists no environments.
+      warn(
+        'log-viewer: LOG_VIEWER_TOKEN is not used in production unless token.environments lists it',
+        {
+          hint: "add token: { environments: ['production'] } to config/log-viewer.ts only if you mean it; prefer a gate (platformGate())",
+        },
+      )
+    else if (!tokenEnvironmentAllows(DEFAULT_TOKEN_ENVIRONMENTS, appEnv))
       warn('log-viewer: LOG_VIEWER_TOKEN opens the viewer outside APP_ENV=local', {
         appEnv,
         hint: `from 0.3 it only works where token.environments lists it (default ${JSON.stringify(DEFAULT_TOKEN_ENVIRONMENTS)}); add token: { environments: ['${appEnv || 'local'}'] } to config/log-viewer.ts to keep this`,
       })
-    if (listed === undefined || tokenEnvironmentAllows(listed, appEnv))
+    const graced = listed === undefined && appEnv !== 'production'
+    if (graced || (listed !== undefined && tokenEnvironmentAllows(listed, appEnv)))
       tokenPolicy = {
         token,
         sessions: toolSession(TOOL, token),
@@ -608,6 +622,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
    * host (a scanner reaching the published port by IP, or a rebinding name, never sees it).
    */
   const signInOffered = (request: Request, info: ViewerRequestInfo): boolean =>
+    !isCrossSite(request) &&
     policy.authorize === undefined &&
     policy.token !== undefined &&
     (policy.allowList === undefined || ipAllowed(policy.allowList, info.ip)) &&
@@ -624,7 +639,7 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
     if (!signInOffered(request, info)) return HIDDEN
     const access = policy.token
     if (access === undefined) return HIDDEN
-    const secure = isHttps(request)
+    const secure = isHttps(request, options.appUrl)
     if (request.method === 'GET' || request.method === 'HEAD') {
       if (localAdmits(policy, request, info.ip)) return respond(303, null, { location: basePath })
       const response = loginPage(200, false)
@@ -970,7 +985,11 @@ export function createViewerHandler(options: ViewerOptions = {}): ViewerHandler 
       const refused = csrfRefusal(request, decision)
       if (refused !== undefined) return refused
       return respond(204, null, {
-        'set-cookie': clearSessionCookie(SESSION_COOKIE, basePath, isHttps(request)),
+        'set-cookie': clearSessionCookie(
+          SESSION_COOKIE,
+          basePath,
+          isHttps(request, options.appUrl),
+        ),
       })
     }
     if (sub === '/api/clear') return clear(request, decision, caller)

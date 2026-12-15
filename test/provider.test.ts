@@ -337,14 +337,23 @@ describe('@strutvane/log-viewer/provider', () => {
     await app.shutdown()
   })
 
-  test('0.1 config (token as a string) in production: still honoured in 0.2, with a warning', async () => {
+  test('0.1 config (token as a string): honoured in staging (grace), never in production without environments', async () => {
     const token = 'a-long-enough-viewer-token-0123456789' // trufflehog:ignore
-    const { app, request } = await boot({ appEnv: 'production', logViewer: { token } })
     const bearer = (value: string) => ({ headers: { authorization: `Bearer ${value}` } })
-    expect((await request(`${PROD}/api/files`, bearer(token)))?.status).toBe(200)
-    const wrong = await request(`${PROD}/api/files`, bearer('wrong-token-123456')) // trufflehog:ignore
+    const staging = await boot({ appEnv: 'staging', logViewer: { token } })
+    expect((await staging.request(`${PROD}/api/files`, bearer(token)))?.status).toBe(200)
+    const wrong = await staging.request(`${PROD}/api/files`, bearer('wrong-token-123456')) // trufflehog:ignore
     expect(passedThrough(wrong)).toBe(true)
-    await app.shutdown()
+    await staging.app.shutdown()
+    const prod = await boot({ appEnv: 'production', logViewer: { token } })
+    expect(passedThrough(await prod.request(`${PROD}/api/files`, bearer(token)))).toBe(true)
+    await prod.app.shutdown()
+    const listed = await boot({
+      appEnv: 'production',
+      logViewer: { token: { value: token, environments: ['production'] } },
+    })
+    expect((await listed.request(`${PROD}/api/files`, bearer(token)))?.status).toBe(200)
+    await listed.app.shutdown()
   })
 
   test('enabled: false turns the viewer off; a custom path moves it', async () => {

@@ -38,7 +38,7 @@ That's it: it installs the package and runs its installer. If you installed the 
 |---|---|
 | `config/log-viewer.ts` | Created: the viewer's settings (kept if you already have one) |
 | `config/index.ts` | Lists it as `logViewer` |
-| `.env`, `.env.example` | `LOG_VIEWER_ENABLED=true`, `LOG_VIEWER_TOKEN=` (empty: token access off) |
+| `.env`, `.env.example` | `LOG_VIEWER_ENABLED=true`, and `LOG_VIEWER_TOKEN`: 32 random bytes in `.env`, empty in `.env.example`, never printed (an existing value, even an empty one, is kept) |
 | `bootstrap/providers.ts` | Registers `@strutvane/log-viewer/provider` |
 
 Run `node strut dev` and open <http://localhost:3000/_strutvane/logs>. `node strut remove log-viewer` reverses every edit (your `config/log-viewer.ts` is kept).
@@ -49,10 +49,14 @@ If a file doesn't look like the one the skeleton ships, the installer leaves it 
 
 | Situation | Access |
 |---|---|
-| `APP_ENV=local`, browser on the same machine | **Open**, for requests to `localhost`, `127.0.0.1` or `[::1]` from a loopback address. Any other `Host` header gets a 404 (this blocks DNS-rebinding pages), and so does another machine on the network |
+| `APP_ENV=local`, browser on the same machine | **Open**, for requests to `localhost`, `127.0.0.1` or `[::1]` from a known loopback address, with no trusted proxies (`TRUST_PROXY` 0) and no forwarding headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Any other or missing `Host` header gets a 404 (this blocks DNS-rebinding pages), and so does another machine, a tunnel, or an adapter that doesn't pass the socket address |
 | Your gate (see below) | **Only your rule decides**: `true` opens it, anything else is a 404 |
-| `LOG_VIEWER_TOKEN` set (16+ characters) | `Authorization: Bearer <token>`, or sign in once in a browser: the page shows a form that posts the token to `/_strutvane/logs/login` and sets an 8-hour, HttpOnly, SameSite=Strict cookie. The token is never accepted in the URL (URLs end up in browser history, proxy logs and `Referer` headers). Also works in local mode from Docker, WSL or a VM |
-| Anything else (production with nothing set) | **404** |
+| `LOG_VIEWER_TOKEN` (32+ characters), in the `APP_ENV`s `token.environments` lists (default `['local']`), no gate bound | `Authorization: Bearer <token>`, or sign in once in a browser at `/_strutvane/logs/login` (offered only when the `Host` is `localhost`, `127.0.0.1`, `[::1]` or your `APP_URL`'s host): an 8-hour cookie, `HttpOnly`, `SameSite=Strict`, `Path=/_strutvane/logs`, `Secure` over https. The token is never accepted in the URL (URLs end up in browser history, proxy logs and `Referer` headers). This is how you open it from Docker, WSL or a VM |
+| Anything else (production with nothing set, a wrong token, a stale cookie, a cross-site request) | **Your app's own 404** |
+
+**The token (RFC-0026, draft; these defaults are provisional until it is accepted).** Wrong tokens count: 10 a minute from one address, then `429 rate_limited` with `Retry-After` before anything more is compared. **`node strut log-viewer:token`** writes a new token to `.env` (every session and script using the old one stops at the next start; `--show` prints it, only to an interactive terminal). In Docker mode the boot logs one line with the sign-in address.
+
+**Upgrading from 0.1:** a token of 16–31 characters still works in 0.2 with a warning at every start, and from 0.3 is refused; a token in an app without `token.environments` still works outside `APP_ENV=local` in 0.2, with a warning naming the line to add (`token: { environments: ['staging'] }`), and from 0.3 only in the listed environments. An app installed with 0.1 has an empty `LOG_VIEWER_TOKEN=`: run `node strut log-viewer:token`. 0.1's `token: env.optional('LOG_VIEWER_TOKEN')` line keeps working; the new template writes `token: { environments: ['local'] }` instead, so the secret stays out of the config tree that `node strut config:cache` writes to disk. Refusals are now the app's own 404 (0.1 answered 401, and its own plain 404), and `POST /login` from a browser through Docker works (0.1 compared `Origin` with the container's bind address and answered 403).
 
 ### The gate
 
@@ -92,7 +96,7 @@ import { defineConfig } from '@strutvane/framework'
 export default defineConfig((env) => ({
   enabled: env.boolean('LOG_VIEWER_ENABLED', true),
   path: '/_strutvane/logs',
-  token: env.optional('LOG_VIEWER_TOKEN'),
+  token: { environments: ['local'] }, // where LOG_VIEWER_TOKEN (from .env) applies
   ipAllowList: [] as string[], // e.g. ['10.0.0.0/8']; checked against the socket peer, never a forwarded header
 }))
 ```
@@ -131,10 +135,11 @@ Under the viewer path (default `/_strutvane/logs`). Errors are RFC 9457 problems
 | GET | `/api/records` | Records, newest first. `limit` (1–500, default 100), `cursor`, and the filters |
 | GET | `/api/download?day=YYYY-MM-DD&format=ndjson\|csv` | One day, oldest first, every process merged |
 | GET | `/api/tail` | Live tail (Server-Sent Events) |
-| GET | `/api/session` | The CSRF token for `clear` |
+| GET | `/api/session` | `{ mode, csrfToken }`: how you got in (`authorize`, `local`, `token`, `bearer`) and the CSRF token for `clear` and `logout` (`null` for a bearer client) |
 | POST | `/api/clear` | `{"confirm":"DELETE","before":"YYYY-MM-DD"}` (platform callers only) |
 | GET | `/login` | The sign-in form for token access |
 | POST | `/login` | `token=…` (form) or `{"token":"…"}` (JSON): sets the session cookie and redirects to the page |
+| POST | `/logout` | Ends a cookie session (`X-CSRF-Token`) |
 
 Filters (all optional): `level` (comma-separated; `warn`, `fatal` and `trace` are accepted aliases), `channel`, `q`, `from`, `to` (ISO 8601), `route`, `status`, `requestId`, `traceId`, `tenantId`. An invalid filter is a 400 `invalid_query`, never silently ignored.
 
@@ -194,7 +199,7 @@ app.use(logs())
 
 ## Security, in short
 
-- **Deny by default**, a 404 for anyone without access, and secrets compared in constant time. The token is accepted in a header or a POST body, never in the URL.
+- **Deny by default**, the app's own 404 for anyone without access, and secrets compared in constant time. The token is accepted in a header or a POST body, never in the URL, and wrong tokens are rate-limited per address.
 - **Tenant isolation**: `platformGate()` admits platform users only; any actor with a `tenantId` sees only its own tenant's records and can't clear, whatever the gate says.
 - **Audited**: every download and clear goes to `onAudit` or, by default, the framework logger.
 - **Log text is hostile**: the page renders it with `textContent` only under a strict CSP with a per-response nonce; the React screen renders it as text; CSV cells that could run as formulas are neutralised, including after leading spaces, no-break spaces or zero-width characters.

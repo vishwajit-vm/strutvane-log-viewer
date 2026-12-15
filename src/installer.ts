@@ -86,8 +86,9 @@ export default defineConfig((env) => ({
    */
   token: { environments: ['local'] },
   /**
-   * Only these client IPs or CIDR ranges may reach it, e.g. ['10.0.0.0/8'] (the socket peer, never
-   * a forwarded header). Empty: no IP restriction; the rules above still decide who gets in.
+   * Only these client IPs or CIDR ranges may reach it, e.g. ['10.0.0.0/8']: the app's client
+   * address (the socket peer, or with TRUST_PROXY set the address your trusted proxies report).
+   * Empty: no IP restriction; the rules above still decide who gets in.
    */
   ipAllowList: [] as string[],
 }))
