@@ -11,6 +11,8 @@
 
 </div>
 
+**npm:** [`@strutvane/log-viewer`](https://www.npmjs.com/package/@strutvane/log-viewer) · **Changelog:** [CHANGELOG.md](CHANGELOG.md) · **Docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
+
 > [!NOTE]
 > **`0.1.0`, the first release under this name.** This package used to be `@strutvane/logs`. Since [ADR-0022](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0022-laravel-style-log-channels.md) logging itself is part of the framework (`@strutvane/framework/log`), and this package is only the viewer. See [Migrating from `@strutvane/logs`](#migrating-from-strutvanelogs).
 
