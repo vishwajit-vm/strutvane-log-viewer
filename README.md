@@ -180,7 +180,7 @@ app.use(logs())
 | `@strutvane/log-viewer/installer` | The installer `node strut add log-viewer` runs |
 | `@strutvane/log-viewer/http`, `/node`, `/hono`, `/express` | Request-logging adapters (deprecated) |
 
-`@strutvane/framework` is a required peer dependency (`^0.4.0 || ^0.5.0`: framework 0.4 or 0.5); `react`, `hono` and `express` are optional peers.
+`@strutvane/framework` is a required peer dependency (`^0.4.0 || ^0.5.0 || ^0.6.0`: framework 0.4, 0.5 or 0.6); `react`, `hono` and `express` are optional peers.
 
 ## Migrating from `@strutvane/logs`
 
