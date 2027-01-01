@@ -226,6 +226,12 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). npm only (npm 11.19+). The quality gate is `npm run ci` (lint → typecheck → tests with coverage → build).
 
+## Author
+
+Strutvane is created and maintained by **Vishwajit Mall** — [@vishwajitvm](https://github.com/vishwajitvm) · vishwajitmall50@gmail.com
+
+Trademarks: see [TRADEMARKS.md](TRADEMARKS.md).
+
 ## License
 
-[MIT](LICENSE) © 2026 The Strutvane Authors
+[MIT](LICENSE) © 2026 Vishwajit Mall
